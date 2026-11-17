@@ -51,7 +51,7 @@ function parseJsonArr<T>(val: unknown): T[] {
   return [];
 }
 
-export async function getOrCreateBrainProfile(): Promise<BrainProfileRecord> {
+async function getOrCreateBrainProfile(): Promise<BrainProfileRecord> {
   const hasTyped = Boolean((db as unknown as { aIBrainProfile?: unknown }).aIBrainProfile);
   if (hasTyped) {
     const existing = await db.aIBrainProfile.findUnique({ where: { id: DEFAULT_PROFILE_ID } });
@@ -127,7 +127,7 @@ export async function getOrCreateBrainProfile(): Promise<BrainProfileRecord> {
   };
 }
 
-export async function updateBrainProfile(patch: Partial<BrainProfileRecord>): Promise<BrainProfileRecord> {
+async function updateBrainProfile(patch: Partial<BrainProfileRecord>): Promise<BrainProfileRecord> {
   const cur = await getOrCreateBrainProfile();
   const next: BrainProfileRecord = {
     id: DEFAULT_PROFILE_ID,
@@ -167,7 +167,7 @@ export async function updateBrainProfile(patch: Partial<BrainProfileRecord>): Pr
   return next;
 }
 
-export async function recordInteractionLog(entry: {
+async function recordInteractionLog(entry: {
   query: string;
   response: string;
   intentType: string;
@@ -200,7 +200,7 @@ export async function recordInteractionLog(entry: {
   }
 }
 
-export async function computeBrainAnalytics() {
+async function computeBrainAnalytics() {
   const profile = await getOrCreateBrainProfile();
   const hasTyped = Boolean((db as unknown as { aIInteractionLog?: unknown }).aIInteractionLog);
   const logs = hasTyped
