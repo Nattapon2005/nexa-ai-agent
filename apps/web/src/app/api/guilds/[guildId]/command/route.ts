@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { auth, canAccessGuild } from "@/lib/auth";
+import { isValidOrigin } from "@/lib/origin";
 import { redis } from "@/lib/redis";
 const bodySchema = z.object({
   action: z.enum([
@@ -40,8 +41,7 @@ export async function POST(request: Request, {params}:{params:Promise<{guildId:s
   const session = await auth();
   if (!session?.user) return NextResponse.json({error:"Unauthorized"},{status:401});
   if (!await canAccessGuild(guildId)) return NextResponse.json({error:"Forbidden"},{status:403});
-  const origin = request.headers.get("origin");
-  if (origin && origin !== new URL(request.url).origin) return NextResponse.json({error:"Invalid origin"},{status:403});
+  if (!isValidOrigin(request)) return NextResponse.json({error:"Invalid origin"},{status:403});
   const parsed = bodySchema.safeParse(await request.json().catch(()=>null));
   if (!parsed.success) return NextResponse.json({error:"Invalid command"},{status:400});
   if (parsed.data.action === "play" && !parsed.data.track) return NextResponse.json({error:"Track required"},{status:400});

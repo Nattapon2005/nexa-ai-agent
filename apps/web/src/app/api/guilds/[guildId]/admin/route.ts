@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth, memberGuilds, canManageGuild } from "@/lib/auth";
+import { isValidOrigin } from "@/lib/origin";
 import { db } from "@nexa/database";
 import { z } from "zod";
 const snowflake = z.string().regex(/^\d{17,20}$/);
@@ -28,8 +29,7 @@ export async function GET(request:Request,{params}:{params:Promise<{guildId:stri
 }
 async function mutate(request:Request,guildId:string,remove:boolean) {
  if (!await canManageGuild(guildId)) return NextResponse.json({error:"Forbidden"},{status:403});
- const origin=request.headers.get("origin");
- if(origin && origin!==new URL(request.url).origin) return NextResponse.json({error:"Invalid origin"},{status:403});
+ if(!isValidOrigin(request)) return NextResponse.json({error:"Invalid origin"},{status:403});
  const parsed=schema.safeParse(await request.json().catch(()=>null));
  if(!parsed.success || (!remove && parsed.data.nickname===undefined)) return NextResponse.json({error:"Invalid member details"},{status:400});
  try {

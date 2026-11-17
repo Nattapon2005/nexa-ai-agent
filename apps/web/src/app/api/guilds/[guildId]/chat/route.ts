@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { auth, canAccessGuild } from "@/lib/auth";
+import { isValidOrigin } from "@/lib/origin";
 import { db } from "@nexa/database";
 import { askAI, parseAICommand, type AILearnedMemory, type ChatTurn } from "@nexa/ai";
 
@@ -72,8 +73,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ gui
   const { guildId } = await params;
   const user = await identity(guildId);
   if (!user) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  const origin = request.headers.get("origin");
-  if (origin && origin !== new URL(request.url).origin) return NextResponse.json({ error: "Invalid origin" }, { status: 403 });
+  if (!isValidOrigin(request)) return NextResponse.json({ error: "Invalid origin" }, { status: 403 });
   const parsed = requestSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: "Question required" }, { status: 400 });
   try {
