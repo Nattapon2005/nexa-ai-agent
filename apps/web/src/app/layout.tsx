@@ -4,5 +4,9 @@ import "./chat.css";
 import "./workspace.css";
 import "./music-modes.css";
 import "./listening-polish.css";
-export const metadata: Metadata = {title:"NEXA — Discord Music & AI",description:"Control your Discord music bot"};
-export default function RootLayout({children}:{children:React.ReactNode}) { return <html lang="en"><body>{children}</body></html>; }
+export const metadata: Metadata = {
+  title: "NEXA Studio — Personal AI & Audio Workspace",
+  description: "Autonomous personal AI assistant and audio controller workspace",
+  robots: { index: false, follow: false },
+};
+export default function RootLayout({children}:{children:React.ReactNode}) { return <html lang="th"><body>{children}</body></html>; }
