@@ -3,7 +3,7 @@ import { redis } from "./redis";
 import { resolveWorkspaceRoot } from "./desktop-agent";
 import { fetchLiveWeatherSummary } from "@nexa/ai";
 import fs from "node:fs";
-import type { BrainProfileRecord } from "../app/api/ai/brain/route";
+import type { BrainProfileRecord } from "./brain-profile";
 
 export interface SubsystemHealth {
   name: string;

@@ -7,7 +7,7 @@ dist
 coverage
 .npm-cache
 .tools
-video
+
 
 # Ignore all markdown files except root README.md
 *.md

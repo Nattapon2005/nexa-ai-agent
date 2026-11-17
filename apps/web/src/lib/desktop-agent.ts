@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { AIActionIntent } from "@nexa/ai";
-import type { BrainProfileRecord } from "../app/api/ai/brain/route";
+import type { BrainProfileRecord } from "./brain-profile";
 
 export function resolveWorkspaceRoot(): string {
   const defaultPath = "d:\\All_BOT\\project_bot_discord";

@@ -26,7 +26,7 @@ import {
   recordInteractionLog,
   updateBrainProfile,
   type BrainProfileRecord,
-} from "../brain/route";
+} from "@/lib/brain-profile";
 
 export const dynamic = "force-dynamic";
 
