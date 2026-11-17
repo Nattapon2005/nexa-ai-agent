@@ -14,7 +14,7 @@
     "db:migrate": "prisma migrate dev --schema packages/database/prisma/schema.prisma",
     "commands": "npm run commands -w @nexa/bot",
     "verify:oauth": "node scripts/verify-oauth.mjs",
-    "postinstall": "npm run db:generate"
+    "postinstall": "node scripts/ensure-ytdlp.mjs && npm run db:generate"
   },
   "devDependencies": {"concurrently": "^9.1.2", "prisma": "^6.9.0", "typescript": "^5.8.3"},
   "overrides": {"deepmerge-ts": "^8.0.2"}

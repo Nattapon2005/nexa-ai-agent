@@ -14,9 +14,10 @@ function cacheTrack(track: Track): Track {
 }
 export function ytDlpPath(): string {
   if (process.env.YT_DLP_PATH) return process.env.YT_DLP_PATH;
-  const candidate = path.resolve(process.cwd(), "../../.tools/yt-dlp.exe");
+  const binName = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
+  const candidate = path.resolve(process.cwd(), `../../.tools/${binName}`);
   if (existsSync(candidate)) return candidate;
-  const rootCandidate = path.resolve(process.cwd(), ".tools/yt-dlp.exe");
+  const rootCandidate = path.resolve(process.cwd(), `.tools/${binName}`);
   return existsSync(rootCandidate) ? rootCandidate : "yt-dlp";
 }
 export function youtubeVideoId(input: string): string | null {
@@ -38,19 +39,100 @@ export async function youtubeTrack(id: string): Promise<Track | null> {
   const cached = trackCache.get(`youtube:${id}`);
   if (cached) return { ...cached };
   const url = `https://www.youtube.com/watch?v=${id}`;
-  const {stdout} = await execFileAsync(ytDlpPath(),["--no-playlist","--dump-single-json","--skip-download","--no-warnings","--no-check-certificates",url],{timeout:20000,maxBuffer:2_000_000,windowsHide:true});
-  const item = JSON.parse(stdout) as {id?:string;title?:string;uploader?:string;thumbnail?:string;duration?:number;live_status?:string};
-  if (item.id !== id || item.live_status === "is_live") return null;
-  return cacheTrack({id,title:item.title ?? "Untitled",artist:item.uploader ?? "YouTube",artwork:item.thumbnail ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,durationMs:Math.round((item.duration ?? 0)*1000),streamUrl:url,requestedBy:"",source:"youtube"});
+  try {
+    const {stdout} = await execFileAsync(ytDlpPath(),["--no-playlist","--dump-single-json","--skip-download","--no-warnings","--no-check-certificates",url],{timeout:12000,maxBuffer:2_000_000,windowsHide:true});
+    const item = JSON.parse(stdout) as {id?:string;title?:string;uploader?:string;thumbnail?:string;duration?:number;live_status?:string};
+    if (item.id === id && item.live_status !== "is_live") {
+      return cacheTrack({id,title:item.title ?? "Untitled",artist:item.uploader ?? "YouTube",artwork:item.thumbnail ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,durationMs:Math.round((item.duration ?? 0)*1000),streamUrl:url,requestedBy:"",source:"youtube"});
+    }
+  } catch {
+    // Fallback to YouTube public oEmbed API when yt-dlp is unavailable or blocked on cloud IPs
+  }
+
+  try {
+    const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, {
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!oembedRes.ok) return null;
+    const data = (await oembedRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
+    return cacheTrack({
+      id,
+      title: data.title ?? "YouTube Video",
+      artist: data.author_name ?? "YouTube",
+      artwork: data.thumbnail_url ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      durationMs: 0,
+      streamUrl: url,
+      requestedBy: "",
+      source: "youtube",
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function fallbackYouTubeHtmlSearch(term: string, count: number): Promise<Track[]> {
+  try {
+    const res = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(term)}`, {
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const match = html.match(/var ytInitialData = (\{.+?\});<\/script>/);
+    if (!match?.[1]) return [];
+    const data = JSON.parse(match[1]) as Record<string, unknown>;
+    const contents = (data as {
+      contents?: { twoColumnSearchResultsRenderer?: { primaryContents?: { sectionListRenderer?: { contents?: Array<{ itemSectionRenderer?: { contents?: Array<{ videoRenderer?: Record<string, unknown> }> } }> } } } }
+    })?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents;
+    if (!Array.isArray(contents)) return [];
+
+    const out: Track[] = [];
+    for (const section of contents) {
+      const items = section.itemSectionRenderer?.contents ?? [];
+      for (const item of items) {
+        const v = item.videoRenderer as {
+          videoId?: string;
+          title?: { runs?: Array<{ text?: string }> };
+          ownerText?: { runs?: Array<{ text?: string }> };
+          lengthText?: { simpleText?: string };
+        } | undefined;
+        if (!v?.videoId || !/^[\w-]{11}$/.test(v.videoId)) continue;
+        const title = v.title?.runs?.map(r => r.text).join("") ?? "Untitled";
+        const artist = v.ownerText?.runs?.map(r => r.text).join("") ?? "YouTube";
+        let durationMs = 0;
+        if (v.lengthText?.simpleText) {
+          const parts = v.lengthText.simpleText.split(":").map(Number);
+          if (parts.every(n => !Number.isNaN(n))) {
+            durationMs = parts.reduce((acc, n) => acc * 60 + n, 0) * 1000;
+          }
+        }
+        out.push(cacheTrack({
+          id: v.videoId,
+          title,
+          artist,
+          artwork: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+          durationMs,
+          streamUrl: `https://www.youtube.com/watch?v=${v.videoId}`,
+          requestedBy: "",
+          source: "youtube",
+        }));
+        if (out.length >= count) return out;
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export async function searchYouTubeTracks(query: string, count = 4): Promise<Track[]> {
   const term = query.trim().slice(0, 120);
   if (!term) return [];
+  const limit = Math.min(count, 8);
   try {
     const {stdout} = await execFileAsync(
       ytDlpPath(),
-      ["--flat-playlist","--dump-single-json","--skip-download","--no-warnings","--no-check-certificates",`ytsearch${Math.min(count, 8)}:${term}`],
+      ["--flat-playlist","--dump-single-json","--skip-download","--no-warnings","--no-check-certificates",`ytsearch${limit}:${term}`],
       {timeout:8000,maxBuffer:2_000_000,windowsHide:true}
     );
     const parsed = JSON.parse(stdout) as {entries?: Array<{id?:string;title?:string;uploader?:string;channel?:string;duration?:number;live_status?:string}>};
@@ -69,10 +151,11 @@ export async function searchYouTubeTracks(query: string, count = 4): Promise<Tra
         source: "youtube",
       }));
     }
-    return out;
+    if (out.length > 0) return out;
   } catch {
-    return [];
+    // Fallback below
   }
+  return fallbackYouTubeHtmlSearch(term, limit);
 }
 
 export async function resolveTrack(input: string): Promise<Track | null> {
