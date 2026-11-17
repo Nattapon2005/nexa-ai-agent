@@ -1,0 +1,19 @@
+{
+  "name": "nexa-discord-ai",
+  "private": true,
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "dev": "concurrently -n web,bot -c green,cyan \"npm:dev -w @nexa/web\" \"npm:dev -w @nexa/bot\"",
+    "dev:rust": "concurrently -n web,bot-rust -c green,yellow \"npm:dev -w @nexa/web\" \"npm:dev -w @nexa/bot-rust\"",
+    "bot:rust": "npm run dev -w @nexa/bot-rust",
+    "build": "npm run build -w @nexa/web && npm run build -w @nexa/bot",
+    "typecheck": "npm run typecheck -w @nexa/web && npm run typecheck -w @nexa/bot",
+    "test": "node --import tsx --test packages/music/*.test.ts packages/voice/*.test.ts scripts/*.test.ts",
+    "db:generate": "prisma generate --schema packages/database/prisma/schema.prisma",
+    "db:migrate": "prisma migrate dev --schema packages/database/prisma/schema.prisma",
+    "commands": "npm run commands -w @nexa/bot",
+    "verify:oauth": "node scripts/verify-oauth.mjs"
+  },
+  "devDependencies": {"concurrently": "^9.1.2", "prisma": "^6.9.0", "typescript": "^5.8.3"},
+  "overrides": {"deepmerge-ts": "^8.0.2"}
+}

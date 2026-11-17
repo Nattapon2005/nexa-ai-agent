@@ -1,0 +1,336 @@
+.music-mode-switch {
+    display: inline-flex;
+    gap: 5px;
+    padding: 5px;
+    margin: 0 0 25px;
+    border: 1px solid #34343c;
+    border-radius: 12px;
+    background: #17171d;
+}
+.music-mode-switch button {
+    border: 0;
+    border-radius: 8px;
+    padding: 10px 15px;
+    background: transparent;
+    color: #b9b9c3;
+    font-size: 12px;
+    font-weight: 700;
+}
+.music-mode-switch button:hover {
+    color: #f1f1f3;
+    background: #26262c;
+}
+.music-mode-switch button.selected {
+    background: #b2ff5a;
+    color: #16210d;
+}
+.personal-player {
+    display: grid;
+    gap: 22px;
+    padding-bottom: 20px;
+}
+.personal-intro {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    padding: 22px 24px;
+    background: #171c18;
+    border: 1px solid #33402f;
+    border-radius: 16px;
+}
+.personal-intro-icon {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    background: #b2ff5a18;
+    color: var(--green);
+}
+.personal-intro h2 {
+    font:
+        700 23px Outfit,
+        sans-serif;
+    margin: 6px 0;
+}
+.personal-intro p,
+.personal-card p {
+    font-size: 12px;
+    line-height: 1.7;
+    color: #aaaab3;
+    margin: 0 0 18px;
+}
+.personal-intro p {
+    margin: 0;
+}
+.personal-columns {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 20px;
+    align-items: stretch;
+}
+.personal-card {
+    min-width: 0;
+    padding: 22px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--panel);
+}
+.personal-card > .section-head {
+    margin: 0 0 14px;
+}
+.personal-card .section-head h2 {
+    font-size: 19px;
+}
+.spotify-link-row {
+    display: flex;
+    gap: 9px;
+    margin: 20px 0 14px;
+}
+.spotify-link-row input,
+.personal-search input {
+    min-width: 0;
+    width: 100%;
+    color: #f1f1f4;
+    background: #101015;
+    border: 1px solid #34343d;
+    border-radius: 9px;
+    padding: 11px 12px;
+    font-size: 12px;
+}
+.spotify-link-row input:focus,
+.personal-search:focus-within {
+    border-color: var(--green);
+}
+.spotify-link-row button {
+    flex: none;
+}
+.spotify-placeholder {
+    min-height: 352px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 11px;
+    border: 1px dashed #4a5146;
+    border-radius: 12px;
+    color: #b2ff5a;
+    background: #1c231b;
+}
+.spotify-placeholder strong {
+    color: #e4e4e8;
+    font-size: 14px;
+}
+.spotify-placeholder span {
+    color: #a3a3ad;
+    font-size: 12px;
+}
+.spotify-frame {
+    border: 0;
+    border-radius: 12px;
+    display: block;
+    margin-top: 14px;
+    background: #111;
+}
+.youtube-frame {
+    display: block;
+    max-width: 100%;
+    border: 0;
+    border-radius: 12px;
+    background: #111;
+}
+.spotify-open-link {
+    display: inline-block;
+    margin-top: 12px;
+    color: #c4e8a6;
+    font-size: 11px;
+    text-decoration: none;
+}
+.spotify-open-link:hover {
+    text-decoration: underline;
+}
+.personal-search {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    border: 1px solid #34343d;
+    border-radius: 9px;
+    padding-left: 12px;
+    background: #101015;
+    color: #aaaab3;
+    margin-bottom: 14px;
+}
+.personal-search input {
+    border: 0;
+    background: none;
+    outline: 0;
+    padding-left: 0;
+}
+.preview-badge {
+    color: #d9eac9;
+    background: #b2ff5a12;
+    border: 1px solid #b2ff5a28;
+    border-radius: 7px;
+    padding: 5px 7px;
+    font-size: 10px;
+    white-space: nowrap;
+}
+.personal-empty {
+    min-height: 200px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    border: 1px dashed #35353d;
+    border-radius: 12px;
+    color: #9c9ca8;
+    text-align: center;
+    padding: 18px;
+}
+.personal-empty strong {
+    color: #e1e1e6;
+    font-size: 13px;
+}
+.personal-empty span {
+    font-size: 11px;
+}
+.personal-results {
+    max-height: 330px;
+    overflow: auto;
+    border: 1px solid #303037;
+    border-radius: 10px;
+}
+.personal-results .song-row:last-child {
+    border-bottom: 0;
+}
+.personal-results .song-duration {
+    white-space: nowrap;
+}
+.personal-now {
+    padding-top: 19px;
+}
+.personal-now p {
+    margin-bottom: 12px;
+}
+.personal-controls {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    flex-wrap: wrap;
+    padding: 8px 0 17px;
+    border-bottom: 1px solid var(--line);
+}
+.personal-controls button {
+    width: 38px;
+    height: 38px;
+    display: grid;
+    place-items: center;
+    border: 1px solid #34343d;
+    border-radius: 10px;
+    background: #222229;
+    color: #e6e6ea;
+}
+.personal-controls .play-button {
+    width: 43px;
+    height: 43px;
+    border: 0;
+    background: var(--green);
+    color: #14210b;
+    border-radius: 50%;
+}
+.personal-time {
+    font-size: 11px;
+    color: #a7a7b1;
+    margin-left: 8px;
+}
+.personal-volume {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #9fa0a9;
+}
+.personal-volume input {
+    width: 110px;
+    accent-color: var(--green);
+}
+.personal-queue {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 17px 0 8px;
+    color: #a9a9b4;
+    font-size: 12px;
+}
+.personal-queue .text-button {
+    margin-left: auto;
+}
+.personal-queue-item {
+    display: flex;
+    gap: 13px;
+    align-items: center;
+    border-top: 1px solid #ffffff0a;
+    padding: 11px 0;
+    font-size: 11px;
+}
+.personal-queue-item > span {
+    color: #777782;
+}
+.personal-queue-item strong {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.personal-queue-item small {
+    color: #a5a5af;
+}
+@media (max-width: 1100px) {
+    .personal-columns {
+        grid-template-columns: 1fr;
+    }
+    .spotify-placeholder {
+        min-height: 220px;
+    }
+}
+@media (max-width: 700px) {
+    .music-mode-switch {
+        display: flex;
+        width: 100%;
+    }
+    .music-mode-switch button {
+        flex: 1;
+        padding: 10px 8px;
+    }
+    .personal-intro {
+        align-items: flex-start;
+        padding: 18px;
+    }
+    .personal-card {
+        padding: 17px;
+    }
+    .personal-intro h2 {
+        font-size: 20px;
+    }
+    .spotify-link-row {
+        flex-direction: column;
+    }
+    .spotify-link-row button {
+        align-self: stretch;
+    }
+    .personal-volume {
+        width: 100%;
+        margin-left: 0;
+    }
+    .personal-volume input {
+        flex: 1;
+    }
+    .preview-badge {
+        font-size: 9px;
+    }
+    .personal-card .section-head h2 {
+        font-size: 17px;
+    }
+}

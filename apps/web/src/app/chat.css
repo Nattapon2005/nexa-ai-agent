@@ -1,0 +1,154 @@
+.chat-card {
+    height: min(650px, calc(100vh - 255px));
+    min-height: 430px;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid #303733;
+    border-radius: 14px;
+    background: #15151b;
+    overflow: hidden;
+}
+
+.chat-heading {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 20px 24px;
+    border-bottom: 1px solid #2b2b32;
+}
+
+.chat-symbol {
+    width: 40px;
+    height: 40px;
+    display: grid;
+    place-items: center;
+    border-radius: 11px;
+    background: #b2ff5a;
+    color: #1c2a12;
+}
+
+.chat-heading strong,
+.chat-heading span {
+    display: block;
+}
+
+.chat-heading strong {
+    font: 700 17px Outfit;
+}
+
+.chat-heading span {
+    color: #92929c;
+    font-size: 11px;
+    margin-top: 3px;
+}
+
+.chat-messages {
+    flex: 1;
+    overflow: auto;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+}
+
+.chat-welcome {
+    margin: auto;
+    text-align: center;
+    color: #b2ff5a;
+}
+
+.chat-welcome h2 {
+    font: 700 24px Outfit;
+    color: #f5f5f6;
+    margin: 15px 0 5px;
+}
+
+.chat-welcome p {
+    font-size: 12px;
+    color: #9999a2;
+}
+
+.chat-message {
+    max-width: 75%;
+    white-space: pre-wrap;
+    line-height: 1.6;
+    font-size: 13px;
+    padding: 12px 15px;
+    border-radius: 12px;
+}
+
+.chat-message.user {
+    align-self: flex-end;
+    background: #31472a;
+    color: #e6ffd4;
+}
+
+.chat-message.assistant {
+    align-self: flex-start;
+    background: #222229;
+    color: #ececf0;
+}
+
+.chat-input {
+    display: flex;
+    gap: 10px;
+    padding: 16px;
+    border-top: 1px solid #2b2b32;
+}
+
+.chat-input input {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid #383840;
+    border-radius: 9px;
+    background: #202027;
+    color: white;
+    outline: 0;
+    padding: 12px 14px;
+    font-size: 13px;
+}
+
+.chat-input input:focus {
+    border-color: #8dcf4a;
+}
+
+.chat-input button {
+    width: 42px;
+    border: 0;
+    border-radius: 9px;
+    background: #b2ff5a;
+    color: #182610;
+    display: grid;
+    place-items: center;
+}
+
+.chat-error {
+    color: #ff9b9b;
+    font-size: 12px;
+    padding: 0 16px;
+    margin: 0 0 10px;
+}
+
+.mic-button {
+    border: 0;
+    background: transparent;
+    color: #a6a6ae;
+    display: grid;
+    place-items: center;
+    padding: 4px;
+}
+
+.mic-button:hover,
+.mic-button.listening {
+    color: #b2ff5a;
+}
+
+.mic-button.listening {
+    animation: mic-pulse 1s infinite;
+}
+
+@keyframes mic-pulse {
+    50% {
+        opacity: 0.35;
+    }
+}

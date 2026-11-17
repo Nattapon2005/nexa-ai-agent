@@ -1,0 +1,149 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "mysql"
+  url = env("DATABASE_URL")
+}
+
+model User {
+  id String @id
+  name String?
+  avatar String?
+  memories UserMemory[]
+  conversations AIConversation[]
+  memberships GuildMember[]
+}
+model Guild {
+  id String @id
+  name String
+  icon String?
+  settings GuildSettings?
+  members GuildMember[]
+  history MusicHistory[]
+  knowledge ServerKnowledge[]
+  conversations AIConversation[]
+  logs BotLog[]
+}
+model GuildSettings {
+  guildId String @id
+  guild Guild @relation(fields: [guildId], references: [id], onDelete: Cascade)
+  musicEnabled Boolean @default(true)
+  aiEnabled Boolean @default(true)
+  knowledgeEnabled Boolean @default(false)
+  voiceEnabled Boolean @default(false)
+  personality String @default("friendly")
+  language String @default("auto")
+  customPrompt String? @db.Text
+  knowledgeChannelIds Json?
+}
+model GuildMember {
+  guildId String
+  userId String
+  role String @default("member")
+  guild Guild @relation(fields: [guildId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@id([guildId, userId])
+  @@index([userId])
+}
+model MusicQueue {
+  id String @id @default(cuid())
+  guildId String
+  position Int
+  track Json
+  @@index([guildId, position])
+}
+model MusicHistory {
+  id String @id @default(cuid())
+  guildId String
+  guild Guild @relation(fields: [guildId], references: [id], onDelete: Cascade)
+  track Json
+  requestedBy String
+  playedAt DateTime @default(now())
+  @@index([guildId, playedAt])
+}
+model AIConversation {
+  id String @id @default(cuid())
+  guildId String?
+  guild Guild? @relation(fields: [guildId], references: [id], onDelete: Cascade)
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages AIMessage[]
+  createdAt DateTime @default(now())
+  @@index([guildId, userId])
+}
+model AIMessage {
+  id String @id @default(cuid())
+  conversationId String
+  conversation AIConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role String
+  content String @db.Text
+  createdAt DateTime @default(now())
+}
+model ServerKnowledge {
+  id String @id @default(cuid())
+  guildId String
+  guild Guild @relation(fields: [guildId], references: [id], onDelete: Cascade)
+  channelId String
+  messageId String
+  content String @db.Text
+  createdAt DateTime @default(now())
+  @@unique([guildId, messageId])
+  @@index([guildId, channelId])
+}
+model UserMemory {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  content String @db.Text
+  createdAt DateTime @default(now())
+  @@index([userId])
+}
+model CommandSettings {
+  guildId String
+  command String
+  enabled Boolean @default(true)
+  allowedRoles Json?
+  @@id([guildId, command])
+}
+model BotLog {
+  id String @id @default(cuid())
+  guildId String
+  guild Guild @relation(fields: [guildId], references: [id], onDelete: Cascade)
+  action String
+  userId String?
+  metadata Json?
+  createdAt DateTime @default(now())
+  @@index([guildId, createdAt])
+}
+model VoiceSession {
+  id String @id @default(cuid())
+  guildId String
+  channelId String
+  startedAt DateTime @default(now())
+  endedAt DateTime?
+  @@index([guildId, startedAt])
+}
+
+model AIBrainProfile {
+  id             String   @id @default("boss")
+  callerTitle    String   @default("บอส")
+  favoriteTracks Json
+  favoriteGenres Json
+  customTriggers Json
+  facts          Json
+  notes          Json
+  updatedAt      DateTime @updatedAt
+}
+
+model AIInteractionLog {
+  id         String   @id @default(cuid())
+  profileId  String   @default("boss")
+  query      String   @db.Text
+  response   String   @db.Text
+  intentType String
+  source     String   @default("local")
+  latencyMs  Int      @default(0)
+  createdAt  DateTime @default(now())
+  @@index([profileId, createdAt])
+}

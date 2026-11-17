@@ -1,0 +1,15 @@
+node_modules
+.next
+dist
+.env
+.env.local
+*.tsbuildinfo
+coverage
+.npm-cache
+.tools
+
+# Ignore all markdown files except root README.md
+*.md
+!/README.md
+!/readme.md
+

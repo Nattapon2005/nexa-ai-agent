@@ -1,0 +1,11 @@
+{
+  "name": "@nexa/bot-rust",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "cargo run --release",
+    "build": "cargo build --release",
+    "check": "cargo check"
+  }
+}
+

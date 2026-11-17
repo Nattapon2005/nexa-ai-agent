@@ -1,0 +1,675 @@
+import { config } from "dotenv";
+config({path:"../../.env.local"});
+config({path:"../../.env"});
+config({path:".env.local"});
+config({path:".env"});
+import { Readable } from "node:stream";
+import { spawn, type ChildProcess } from "node:child_process";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, type ButtonInteraction, type ChatInputCommandInteraction, type Message } from "discord.js";
+import { AudioPlayerStatus, createAudioPlayer, createAudioResource, entersState, getVoiceConnection, joinVoiceChannel, NoSubscriberBehavior, StreamType, VoiceConnectionStatus, type AudioPlayer } from "@discordjs/voice";
+import { Redis } from "ioredis";
+import { GuildQueue, lookupTrack, resolveTrack, ytDlpPath } from "@nexa/music";
+import { askAI, parseAICommand } from "@nexa/ai";
+import { parseVoiceIntent, transcribePcm } from "@nexa/voice";
+import { db } from "@nexa/database";
+import type { LoopMode, MusicCommand, PlayerState, Track } from "@nexa/shared";
+import { captureNextUtterance } from "./voice.js";
+
+const token = process.env.DISCORD_TOKEN;
+if (!token) throw new Error("Set DISCORD_TOKEN in .env");
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMessages] });
+const redis = new Redis(process.env.REDIS_URL ?? "redis://localhost:6379");
+const subscriber = new Redis(process.env.REDIS_URL ?? "redis://localhost:6379");
+const queues = new Map<string, GuildQueue>();
+const players = new Map<string, AudioPlayer>();
+const locks = new Map<string, Promise<void>>();
+const ignoreIdle = new Map<string, number>();
+const streamProcesses = new Map<string, ChildProcess>();
+const streamAborts = new Map<string, AbortController>();
+const playbackSeq = new Map<string, number>();
+
+const queueFor = (id: string) => { let q = queues.get(id); if (!q) { q = new GuildQueue(id); queues.set(id, q); } return q; };
+const nextSeq = (guildId: string) => { const next = (playbackSeq.get(guildId) ?? 0) + 1; playbackSeq.set(guildId, next); return next; };
+const publish = async (guildId: string) => {
+  const state = queueFor(guildId).state;
+  const payload = JSON.stringify(state);
+  await Promise.all([
+    redis.set(`nexa:state:${guildId}`, payload, "EX", 86400),
+    redis.publish(`nexa:events:${guildId}`, payload),
+  ]);
+};
+function serialized(guildId: string, work: () => Promise<void>): Promise<void> {
+  const prior = locks.get(guildId) ?? Promise.resolve();
+  const next = prior.catch(() => undefined).then(work);
+  locks.set(guildId, next);
+  void next.finally(() => { if (locks.get(guildId) === next) locks.delete(guildId); }).catch(() => undefined);
+  return next;
+}
+function connect(guildId: string, channelId: string, receive = false): AudioPlayer {
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) throw new Error("Bot is not in this server");
+  let connection = getVoiceConnection(guildId);
+  if (!connection) connection = joinVoiceChannel({guildId, channelId, adapterCreator: guild.voiceAdapterCreator, selfDeaf: !receive});
+  else if (connection.joinConfig.channelId !== channelId || receive) connection.rejoin({channelId,selfMute:false,selfDeaf:!receive});
+  let player = players.get(guildId);
+  if (!player) {
+    player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
+    player.on(AudioPlayerStatus.Idle, () => {
+      terminateStream(guildId);
+      const ignored = ignoreIdle.get(guildId) ?? 0;
+      if (ignored > 0) { ignoreIdle.set(guildId, ignored - 1); return; }
+      const q = queueFor(guildId);
+      if (!q.state.current || q.state.paused) return;
+      void serialized(guildId, async () => { await advance(guildId, "ended"); }).catch(console.error);
+    });
+    player.on("error", error => {
+      console.error("Audio error", error);
+      const q = queueFor(guildId);
+      if (!q.state.current || q.state.paused) return;
+      void serialized(guildId, async () => { await advance(guildId, "skip"); }).catch(console.error);
+    });
+    players.set(guildId, player);
+  }
+  connection.subscribe(player);
+  queueFor(guildId).state.voiceChannelId = channelId;
+  return player;
+}
+function playerCard(track: Track, paused: boolean, queueLength: number, loop: LoopMode) {
+  const duration = track.durationMs > 0 ? `${Math.floor(track.durationMs / 60000)}:${String(Math.floor(track.durationMs / 1000) % 60).padStart(2,"0")}` : "Live";
+  const embed = new EmbedBuilder()
+    .setColor(paused ? 0xf5a524 : 0x7c3aed)
+    .setAuthor({name:"Eiji Music"})
+    .setTitle(track.title.slice(0,256))
+    .setDescription(`**${track.artist}**`)
+    .addFields(
+      {name:"Status",value:paused ? "Paused" : "Now playing",inline:true},
+      {name:"Duration",value:duration,inline:true},
+      {name:"Up next",value:String(queueLength),inline:true},
+      {name:"Repeat",value:loop === "song" ? "One song" : loop === "queue" ? "Queue" : "Off",inline:true},
+      {name:"Requested by",value:`<@${track.requestedBy}>`,inline:true},
+      {name:"Source",value:track.source === "youtube" ? "YouTube" : "iTunes preview",inline:true},
+    )
+    .setFooter({text:"Use the buttons below to control playback"})
+    .setTimestamp();
+  if (track.artwork) embed.setThumbnail(track.artwork);
+  if (track.source === "youtube") embed.setURL(track.streamUrl);
+  const controls = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId("music:previous").setLabel("Previous").setEmoji("⏮️").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(paused ? "music:resume" : "music:pause").setLabel(paused ? "Resume" : "Pause").setEmoji(paused ? "▶️" : "⏸️").setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId("music:skip").setLabel("Skip").setEmoji("⏭️").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("music:stop").setLabel("Stop").setEmoji("⏹️").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId("music:loop").setLabel(`Repeat: ${loop === "song" ? "One" : loop === "queue" ? "Queue" : "Off"}`).setEmoji(loop === "song" ? "🔂" : "🔁").setStyle(loop === "off" ? ButtonStyle.Secondary : ButtonStyle.Success),
+  );
+  return {embeds:[embed],components:[controls]};
+}
+async function start(guildId: string, track: Track): Promise<void> {
+  const q = queueFor(guildId);
+  const channelId = q.state.voiceChannelId;
+  if (!channelId) throw new Error("Join a voice channel first");
+  terminateStream(guildId);
+  const seq = nextSeq(guildId);
+  const controller = new AbortController();
+  streamAborts.set(guildId, controller);
+
+  const player = connect(guildId, channelId);
+  const connection = getVoiceConnection(guildId);
+  if (!connection) throw new Error("Voice connection unavailable");
+  if (connection.state.status !== VoiceConnectionStatus.Ready) {
+    await entersState(connection, VoiceConnectionStatus.Ready, 12000);
+  }
+  if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
+
+  let input: Readable;
+  let inputType = StreamType.Arbitrary;
+  if (track.source === "youtube") {
+    const child = spawn(
+      ytDlpPath(),
+      ["--no-playlist","--no-warnings","--no-check-certificates","--no-cache-dir","--no-part","--buffer-size","16K","-f","bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio","-o","-",track.streamUrl],
+      {stdio:["ignore","pipe","pipe"],windowsHide:true}
+    );
+    let streamError = "";
+    child.on("error",error => console.error("YouTube stream failed",error));
+    child.stderr.on("data",chunk => { streamError += String(chunk); if (streamError.length > 4000) streamError = streamError.slice(-4000); });
+    child.once("close",code => { if (code && streamProcesses.get(guildId) === child) console.error(`yt-dlp exited ${code}: ${streamError.trim() || "unknown error"}`); });
+    streamProcesses.set(guildId,child);
+    input = child.stdout;
+    inputType = StreamType.WebmOpus;
+  } else {
+    const timeoutSignal = AbortSignal.timeout(8000);
+    const signal = AbortSignal.any ? AbortSignal.any([controller.signal, timeoutSignal]) : timeoutSignal;
+    const response = await fetch(track.streamUrl, { signal });
+    if (!response.ok || !response.body) throw new Error("Preview stream unavailable");
+    if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
+    input = Readable.fromWeb(response.body as never);
+  }
+  const resource = createAudioResource(input, { inlineVolume: true, inputType });
+  resource.volume?.setVolume(q.state.volume / 100);
+  player.play(resource);
+  if (q.state.paused) {
+    player.pause(true);
+  } else {
+    q.state.startedAt = Date.now();
+    q.state.paused = false;
+    q.state.pausedAt = null;
+  }
+  await publish(guildId);
+  void entersState(player, AudioPlayerStatus.Playing, 20000).then(async () => {
+    if (playbackSeq.get(guildId) !== seq) return;
+    if (q.state.paused) {
+      player.pause(true);
+      return;
+    }
+    q.state.startedAt = Date.now();
+    await publish(guildId);
+    try {
+      await db.guild.upsert({where:{id:guildId},create:{id:guildId,name:client.guilds.cache.get(guildId)?.name ?? guildId},update:{}});
+      await db.musicHistory.create({data:{guildId,track:track as never,requestedBy:track.requestedBy}});
+    } catch (error) { console.error("Music history unavailable", error); }
+  }).catch(() => undefined);
+}
+function terminateStream(guildId: string): void {
+  const controller = streamAborts.get(guildId);
+  if (controller) {
+    controller.abort();
+    streamAborts.delete(guildId);
+  }
+  const child = streamProcesses.get(guildId);
+  if (child) {
+    streamProcesses.delete(guildId);
+    try { child.stdout?.destroy(); } catch {}
+    try { child.stderr?.destroy(); } catch {}
+    try { child.kill("SIGKILL"); } catch {}
+    if (process.platform === "win32" && child.pid) {
+      try { spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch {}
+    }
+  }
+}
+async function advance(guildId: string, reason: "skip" | "ended"): Promise<void> {
+  const next = queueFor(guildId).advance(reason);
+  if (next) await start(guildId, next); else { stopPlayer(guildId); await publish(guildId); }
+}
+function stopPlayer(guildId: string): void {
+  nextSeq(guildId);
+  terminateStream(guildId);
+  const player = players.get(guildId);
+  if (!player || player.state.status === AudioPlayerStatus.Idle) return;
+  ignoreIdle.set(guildId,(ignoreIdle.get(guildId) ?? 0)+1);
+  if (!player.stop(true)) ignoreIdle.set(guildId,Math.max(0,(ignoreIdle.get(guildId) ?? 1)-1));
+}
+async function ensureVoiceChannel(guildId: string, userId: string, q: GuildQueue): Promise<string> {
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) throw new Error("Bot is not in this server");
+  let userChannel = guild.voiceStates.cache.get(userId)?.channel;
+  const activeHumanChannel = guild.voiceStates.cache.find(vs => vs.channel && !vs.member?.user.bot)?.channel;
+  const existingBotChannel = (q.state.voiceChannelId ? guild.channels.cache.get(q.state.voiceChannelId) : null) ?? guild.members.me?.voice.channel;
+  if (!userChannel && !activeHumanChannel && !existingBotChannel) {
+    const member = await guild.members.fetch(userId).catch(() => null);
+    userChannel = member?.voice.channel;
+  }
+  const defaultVoiceChannel = guild.channels.cache.find(
+    c => c.isVoiceBased() && c.permissionsFor(client.user!)?.has([PermissionFlagsBits.Connect, PermissionFlagsBits.Speak])
+  );
+  const targetChannel = userChannel ?? activeHumanChannel ?? existingBotChannel ?? defaultVoiceChannel;
+  if (!targetChannel || !targetChannel.isVoiceBased()) {
+    throw new Error("No accessible voice channel found in this Discord server.");
+  }
+  if (!targetChannel.permissionsFor(client.user!)?.has([PermissionFlagsBits.Connect, PermissionFlagsBits.Speak])) {
+    throw new Error("Bot needs Connect and Speak permissions in the voice channel.");
+  }
+  q.state.voiceChannelId = targetChannel.id;
+  return targetChannel.id;
+}
+async function execute(command: MusicCommand): Promise<void> {
+  const {guildId, action} = command;
+  const q = queueFor(guildId);
+  if (command.voiceChannelId) {
+    q.state.voiceChannelId = command.voiceChannelId;
+  } else if (command.requestId && (action === "play" || !q.state.voiceChannelId) && ["play","resume","previous","skip"].includes(action)) {
+    await ensureVoiceChannel(guildId, command.userId, q);
+  }
+  switch (action) {
+    case "join_channel": {
+      const targetChannelId = command.voiceChannelId;
+      if (!targetChannelId) throw new Error("Voice channel ID is required to join");
+      const guild = client.guilds.cache.get(guildId);
+      if (!guild) throw new Error("Bot is not in this server");
+      const channel = guild.channels.cache.get(targetChannelId);
+      if (!channel || !channel.isVoiceBased()) throw new Error("Target channel is not a voice channel");
+      if (!channel.permissionsFor(client.user!)?.has([PermissionFlagsBits.Connect, PermissionFlagsBits.Speak])) {
+        throw new Error("Bot needs Connect and Speak permissions in that voice channel.");
+      }
+      connect(guildId, targetChannelId);
+      q.state.voiceChannelId = targetChannelId;
+      await publish(guildId);
+      return;
+    }
+    case "leave_channel": {
+      stopPlayer(guildId);
+      getVoiceConnection(guildId)?.destroy();
+      q.state.voiceChannelId = null;
+      q.stop();
+      await publish(guildId);
+      return;
+    }
+    case "play": {
+      if (!command.track) throw new Error("Track required");
+      if (!q.state.voiceChannelId) await ensureVoiceChannel(guildId, command.userId, q);
+      const verified = command.requestId
+        ? (command.track.source === "youtube" && /^[\w-]{11}$/.test(command.track.id)
+          ? { ...command.track, streamUrl: `https://www.youtube.com/watch?v=${command.track.id}` }
+          : (command.track.source === "itunes-preview" && command.track.streamUrl.startsWith("https://")
+            ? { ...command.track }
+            : await lookupTrack(command.track.id, command.track.source)))
+        : command.track;
+      if (!verified) throw new Error("Track unavailable");
+      verified.requestedBy = command.userId;
+      const playerIdle = !players.get(guildId) || players.get(guildId)?.state.status === AudioPlayerStatus.Idle;
+      const playImmediately = (Boolean(command.requestId) && command.value !== "queue") || playerIdle || !q.state.current;
+      if (playImmediately) {
+        if (q.state.current && q.state.current.id !== verified.id) {
+          q.state.previous.unshift(q.state.current);
+          if (q.state.previous.length > 30) q.state.previous.length = 30;
+        }
+        stopPlayer(guildId);
+        q.state.current = verified;
+        q.state.startedAt = Date.now();
+        q.state.paused = false;
+        q.state.pausedAt = null;
+        await publish(guildId);
+        try { await start(guildId, verified); } catch (error) { stopPlayer(guildId); q.stop(); await publish(guildId); throw error; }
+      } else {
+        q.add(verified);
+        await publish(guildId);
+      }
+      return;
+    }
+    case "pause": {
+      if (!q.state.current) return;
+      q.pause();
+      players.get(guildId)?.pause(true);
+      break;
+    }
+    case "resume": {
+      if (!q.state.current) {
+        const last = q.back();
+        if (!last) return;
+        if (!q.state.voiceChannelId) await ensureVoiceChannel(guildId, command.userId, q);
+        await publish(guildId);
+        await start(guildId, last);
+        return;
+      }
+      q.resume();
+      const player = players.get(guildId);
+      if (player && (player.state.status === AudioPlayerStatus.Paused || player.state.status === AudioPlayerStatus.AutoPaused)) {
+        player.unpause();
+      } else if (!player || player.state.status === AudioPlayerStatus.Idle) {
+        if (!q.state.voiceChannelId) await ensureVoiceChannel(guildId, command.userId, q);
+        await publish(guildId);
+        await start(guildId, q.state.current);
+        return;
+      }
+      break;
+    }
+    case "skip": stopPlayer(guildId); await advance(guildId, "skip"); return;
+    case "previous": {
+      stopPlayer(guildId);
+      const track = q.back();
+      if (track) {
+        if (!q.state.voiceChannelId) await ensureVoiceChannel(guildId, command.userId, q);
+        await publish(guildId);
+        await start(guildId, track);
+      } else {
+        await publish(guildId);
+      }
+      return;
+    }
+    case "stop": {
+      if (q.state.current && q.state.previous[0]?.id !== q.state.current.id) {
+        q.state.previous.unshift(q.state.current);
+        if (q.state.previous.length > 30) q.state.previous.length = 30;
+      }
+      stopPlayer(guildId);
+      // Keep the current track visible on the web page in stopped state
+      q.pause();
+      q.state.startedAt = null;
+      q.state.pausedAt = null;
+      break;
+    }
+    case "volume": { q.setVolume(Number(command.value)); const state = players.get(guildId)?.state; if (state && "resource" in state) state.resource.volume?.setVolume(q.state.volume / 100); break; }
+    case "shuffle": q.state.shuffle = !q.state.shuffle; break;
+    case "loop": if (["off","song","queue"].includes(String(command.value))) q.setLoop(command.value as "off" | "song" | "queue"); break;
+    case "remove": q.remove(Number(command.value)); break;
+    case "clear": q.state.upcoming = []; break;
+  }
+  await publish(guildId);
+}
+async function handleButton(i: ButtonInteraction): Promise<void> {
+  if (!i.guildId || !i.customId.startsWith("music:")) return;
+  const guildId = i.guildId;
+  const q = queueFor(guildId);
+  const member = await i.guild?.members.fetch(i.user.id);
+  const voiceChannel = member?.voice.channel;
+  if (!voiceChannel || voiceChannel.id !== q.state.voiceChannelId) {
+    await i.reply({content:"Join the bot's voice channel to use these controls.",flags:MessageFlags.Ephemeral});
+    return;
+  }
+  const action = i.customId.slice("music:".length) as MusicCommand["action"];
+  if (!["previous","pause","resume","skip","stop","loop"].includes(action)) return;
+  await i.deferUpdate();
+  try {
+    await serialized(guildId,() => {
+      const value = action === "loop"
+        ? q.state.loop === "off" ? "song" : q.state.loop === "song" ? "queue" : "off"
+        : undefined;
+      return execute({guildId,action,value,userId:i.user.id,voiceChannelId:voiceChannel.id});
+    });
+    const state = q.state;
+    if (state.current) await i.editReply(playerCard(state.current,state.paused,state.upcoming.length,state.loop));
+    else await i.editReply({content:"Playback stopped. The queue is empty.",embeds:[],components:[]});
+  } catch (error) {
+    await i.followUp({content:error instanceof Error ? error.message : "Control failed",flags:MessageFlags.Ephemeral});
+  }
+}
+async function handleAIRequest(guildId: string, userId: string, userName: string, question: string): Promise<{ answer: string; showPlayer: boolean }> {
+  const q = queueFor(guildId);
+  const ownerDiscordId = process.env.OWNER_DISCORD_ID?.trim();
+  const isBoss = Boolean((ownerDiscordId && userId === ownerDiscordId) || (!ownerDiscordId));
+  const aiOptions = {
+    isOwner: isBoss,
+    userName: isBoss ? "บอส" : userName,
+    callerTitle: isBoss ? "บอส" : `คุณ ${userName}`,
+  };
+
+  const intent = parseAICommand(question);
+  let answer = "";
+  let showPlayer = false;
+
+  // Protect destructive commands from non-bosses
+  if (intent?.type === "learning" && intent.action === "clear_memory" && !isBoss) {
+    return {
+      answer: `ขออภัยค่ะคุณ ${userName} สิทธิ์การล้างความจำและฐานข้อมูลของ NEXA สงวนไว้สำหรับบอส (ผู้สร้างระบบ) เท่านั้นค่ะ`,
+      showPlayer: false,
+    };
+  }
+
+  if (intent?.type === "desktop") {
+    if (!isBoss) {
+      return {
+        answer: `ขออภัยค่ะคุณ ${userName} คำสั่งควบคุมเครื่องคอมพิวเตอร์โดยตรงสงวนสิทธิ์ไว้เฉพาะบอสเท่านั้นค่ะ`,
+        showPlayer: false,
+      };
+    }
+    try {
+      if (intent.action === "open_url") {
+        const safeUrl = intent.url.replace(/&/g, "^&");
+        spawn("cmd.exe", ["/c", "start", "", safeUrl], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+      } else if (intent.action === "open_vscode") {
+        spawn("cmd.exe", ["/c", "code", intent.projectPath], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+      } else if (intent.action === "open_app") {
+        if (intent.appId === "explorer") {
+          spawn("explorer.exe", ["d:\\All_BOT\\project_bot_discord"], { detached: true, stdio: "ignore" }).unref();
+        } else if (intent.appId === "terminal") {
+          spawn("cmd.exe", ["/c", "start", "powershell.exe", "-NoExit"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+        } else if (intent.appId === "calculator") {
+          spawn("calc.exe", [], { detached: true, stdio: "ignore" }).unref();
+        } else if (intent.appId === "notepad") {
+          spawn("notepad.exe", [], { detached: true, stdio: "ignore" }).unref();
+        } else if (intent.appId === "taskmgr") {
+          spawn("taskmgr.exe", [], { detached: true, stdio: "ignore" }).unref();
+        } else if (intent.appId === "settings") {
+          spawn("cmd.exe", ["/c", "start", "ms-settings:"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+        }
+      }
+    } catch {}
+    answer = `💻 **NEXA Desktop Agent:** ${intent.reply}`;
+  } else if (intent?.type === "discord") {
+    const guild = client.guilds.cache.get(guildId);
+    if (intent.action === "join_channel" || intent.action === "switch_channel") {
+      const voiceChannels = guild?.channels.cache.filter(c => c.isVoiceBased());
+      let target = intent.channelId ? voiceChannels?.get(intent.channelId) : undefined;
+      if (!target && intent.channelName) {
+        const qName = intent.channelName.toLowerCase().trim();
+        target = voiceChannels?.find(c => c.name.toLowerCase() === qName) ??
+                 voiceChannels?.find(c => c.name.toLowerCase().includes(qName) || qName.includes(c.name.toLowerCase()));
+      }
+      if (target) {
+        await serialized(guildId, () => execute({ guildId, action: "join_channel", voiceChannelId: target.id, userId }));
+        answer = `🔊 **NEXA:** พาบอทเข้าห้องเสียง **${target.name}** เรียบร้อยแล้วค่ะ${isBoss ? "บอส" : ""}`;
+      } else {
+        const available = voiceChannels?.map(c => `• ${c.name}`).join("\n") ?? "ไม่มีห้องเสียง";
+        answer = `ไม่พบห้องเสียง "${intent.channelName}" ในเซิร์ฟเวอร์นี้ค่ะ ห้องเสียงที่มีให้เลือก:\n${available}`;
+      }
+    } else if (intent.action === "leave_channel") {
+      await serialized(guildId, () => execute({ guildId, action: "leave_channel", userId }));
+      answer = `👋 **NEXA:** นำบอทออกจากห้องเสียงเรียบร้อยแล้วค่ะ${isBoss ? "บอส" : ""}`;
+    } else if (intent.action === "list_channels") {
+      const vcs = guild?.channels.cache
+        .filter(c => c.isVoiceBased())
+        .map(c => `🔊 **${c.name}** ${q.state.voiceChannelId === c.id ? "(บอทอยู่ห้องนี้)" : ""}`)
+        .join("\n");
+      answer = `รายชื่อห้องเสียงในเซิร์ฟเวอร์ **${guild?.name ?? guildId}**:\n${vcs || "ไม่มีห้องเสียงในเซิร์ฟเวอร์นี้"}`;
+    } else if (intent.action === "switch_guild") {
+      answer = `💡 บอทรองรับหลายเซิร์ฟเวอร์พร้อมกันค่ะบอส สามารถเชิญบอทไปเซิร์ฟเวอร์อื่นและสลับควบคุมได้ทันทีผ่าน Web Dashboard ที่ส่วนเลือก Server ค่ะ`;
+    }
+  } else if (intent?.type === "music") {
+    if (intent.action === "play") {
+      await ensureVoiceChannel(guildId, userId, q);
+      const track = await resolveTrack(intent.query);
+      if (!track) {
+        answer = `ไม่พบเพลงสำหรับ "${intent.query}" ลองระบุชื่อเพลงหรือศิลปินอีกครั้งนะครับ`;
+      } else {
+        track.requestedBy = userId;
+        await serialized(guildId, () => execute({
+          guildId,
+          action: "play",
+          track,
+          userId,
+          voiceChannelId: q.state.voiceChannelId ?? undefined,
+          requestId: `ai-${Date.now()}`,
+        }));
+        answer = isBoss
+          ? `🎵 **NEXA AI** จัดการเปิดเพลง **${track.title}** — *${track.artist}* ให้บอสเรียบร้อยแล้วค่ะ!`
+          : `🎵 **NEXA AI** เปิดเพลง **${track.title}** — *${track.artist}* ให้คุณ **${userName}** เรียบร้อยแล้วค่ะ!`;
+        showPlayer = true;
+      }
+    } else {
+      const actionValue =
+        intent.action === "volume"
+          ? intent.value
+          : intent.action === "loop"
+            ? q.state.loop === "off"
+              ? "song"
+              : q.state.loop === "song"
+                ? "queue"
+                : "off"
+            : undefined;
+      await serialized(guildId, () => execute({
+        guildId,
+        action: intent.action,
+        value: actionValue,
+        userId,
+        voiceChannelId: q.state.voiceChannelId ?? undefined,
+        requestId: `ai-${Date.now()}`,
+      }));
+      answer = await askAI(question, undefined, [], undefined, aiOptions);
+      showPlayer = Boolean(q.state.current);
+    }
+  } else {
+    const context = `Current playing track: ${q.state.current ? `${q.state.current.title} by ${q.state.current.artist}` : "None"}, Paused: ${q.state.paused}, Queue length: ${q.state.upcoming.length}, Volume: ${q.state.volume}%`;
+    answer = await askAI(question, context, [], undefined, aiOptions);
+  }
+
+  try {
+    await db.guild.upsert({ where: { id: guildId }, create: { id: guildId, name: client.guilds.cache.get(guildId)?.name ?? guildId }, update: {} });
+    await db.user.upsert({ where: { id: userId }, create: { id: userId, name: userName }, update: { name: userName } });
+    let conv = await db.aIConversation.findFirst({ where: { guildId, userId }, orderBy: { createdAt: "desc" } });
+    if (!conv) conv = await db.aIConversation.create({ data: { guildId, userId } });
+    await db.aIMessage.createMany({
+      data: [
+        { conversationId: conv.id, role: "user", content: question },
+        { conversationId: conv.id, role: "assistant", content: answer },
+      ],
+    });
+  } catch {}
+
+  return { answer, showPlayer };
+}
+
+async function handleInteraction(i: ChatInputCommandInteraction): Promise<void> {
+  if (!i.guildId) { await i.reply({content:"Use this command in a server.",flags:MessageFlags.Ephemeral}); return; }
+  const guildId = i.guildId;
+  const name = i.commandName;
+  if (name === "time") {
+    const city = i.options.getString("city",true).toLowerCase();
+    const zones: Record<string,string> = {bangkok:"Asia/Bangkok",tokyo:"Asia/Tokyo",london:"Europe/London"};
+    const zone = zones[city];
+    await i.reply(zone ? new Intl.DateTimeFormat("en-GB",{timeZone:zone,dateStyle:"full",timeStyle:"short"}).format(new Date()) : "Choose Bangkok, Tokyo, or London."); return;
+  }
+  if (name === "ai") {
+    await i.deferReply();
+    try {
+      const q = queueFor(guildId);
+      const { answer, showPlayer } = await handleAIRequest(guildId, i.user.id, i.user.username, i.options.getString("question", true));
+      if (showPlayer && q.state.current) {
+        await i.editReply({ content: answer.slice(0, 1900), ...playerCard(q.state.current, q.state.paused, q.state.upcoming.length, q.state.loop) });
+      } else {
+        await i.editReply(answer.slice(0, 1900));
+      }
+    } catch (e) {
+      await i.editReply(e instanceof Error ? e.message : "AI unavailable");
+    }
+    return;
+  }
+  const q = queueFor(guildId);
+  if (name === "status" || name === "queue" || name === "nowplaying") {
+    const s = q.state;
+    const content = name === "status" ? `Bot online · Queue: ${s.upcoming.length} · Voice: ${s.voiceChannelId ? "connected" : "disconnected"}` : name === "nowplaying" ? (s.current ? `${s.current.title} — ${s.current.artist}` : "Nothing playing") : (s.upcoming.length ? s.upcoming.map((t,n)=>`${n+1}. ${t.title} — ${t.artist}`).join("\n").slice(0,1900) : "Queue is empty");
+    await i.reply(content); return;
+  }
+  const member = await i.guild?.members.fetch(i.user.id);
+  const voiceChannel = member?.voice.channel;
+  if (name === "voice") {
+    if (!i.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) { await i.reply({content:"Manage Server permission required.",flags:MessageFlags.Ephemeral}); return; }
+    const subcommand = i.options.getSubcommand();
+    if (subcommand !== "status") {
+      await db.guild.upsert({where:{id:guildId},create:{id:guildId,name:i.guild?.name ?? guildId},update:{}});
+      await db.guildSettings.upsert({where:{guildId},create:{guildId,voiceEnabled:subcommand === "enable"},update:{voiceEnabled:subcommand === "enable"}});
+    }
+    const enabled = (await db.guildSettings.findUnique({where:{guildId}}))?.voiceEnabled ?? false;
+    await i.reply({content:enabled ? "Voice search enabled. Users can run /listen in a voice channel. Nexa records only that user's next utterance and does not store audio." : "Voice search disabled.",flags:MessageFlags.Ephemeral});
+    return;
+  }
+  if (name === "listen") {
+    if (!voiceChannel) { await i.reply({content:"Join a voice channel first.",flags:MessageFlags.Ephemeral}); return; }
+    if (!(await db.guildSettings.findUnique({where:{guildId}}))?.voiceEnabled) { await i.reply({content:"A server admin must enable voice search with /voice enable.",flags:MessageFlags.Ephemeral}); return; }
+    if (!process.env.STT_API_KEY && !process.env.AI_API_KEY) { await i.reply({content:"Voice search needs STT_API_KEY or AI_API_KEY configured.",flags:MessageFlags.Ephemeral}); return; }
+    await i.deferReply({flags:MessageFlags.Ephemeral});
+    try {
+      connect(guildId,voiceChannel.id,true);
+      const connection = getVoiceConnection(guildId);
+      if (!connection) throw new Error("Voice connection unavailable");
+      await entersState(connection,VoiceConnectionStatus.Ready,10000);
+      await i.editReply("Listening to your next phrase. Say a song name or “play ...” now.");
+      const pcm = await captureNextUtterance(connection.receiver,i.user.id);
+      const transcript = await transcribePcm(pcm);
+      const intent = parseVoiceIntent(transcript);
+      if (!intent) throw new Error("No music request recognized. Try again.");
+      let track: Track | undefined;
+      if (intent.action === "play") {
+        track = await resolveTrack(intent.query) ?? undefined;
+        if (!track) throw new Error(`No song found for “${intent.query}”`);
+      }
+      await serialized(guildId,() => execute({guildId,action:intent.action,track,userId:i.user.id,voiceChannelId:voiceChannel.id}));
+      await i.editReply(track ? `Heard “${transcript}”. Queued ${track.title} — ${track.artist}.` : `Heard “${transcript}”. ${intent.action} done.`);
+    } catch (error) { await i.editReply(error instanceof Error ? error.message : "Voice search failed"); }
+    finally {const connection = getVoiceConnection(guildId); if (connection) connection.rejoin({channelId:voiceChannel.id,selfMute:false,selfDeaf:true});}
+    return;
+  }
+  if (name === "join") {
+    const selectedChannel = i.options.getChannel("channel");
+    const target = (selectedChannel && "isVoiceBased" in selectedChannel && selectedChannel.isVoiceBased()) ? selectedChannel : voiceChannel;
+    if (!target || !("isVoiceBased" in target && target.isVoiceBased())) {
+      await i.reply({content:"Please select a voice channel or join one first.",flags:MessageFlags.Ephemeral});
+      return;
+    }
+    connect(guildId, target.id);
+    q.state.voiceChannelId = target.id;
+    await publish(guildId);
+    await i.reply(`Joined voice channel **${target.name}**`);
+    return;
+  }
+  if (name === "leave") { stopPlayer(guildId); getVoiceConnection(guildId)?.destroy(); q.state.voiceChannelId = null; q.stop(); await publish(guildId); await i.reply("Left voice channel"); return; }
+  if (!voiceChannel || (q.state.voiceChannelId && q.state.voiceChannelId !== voiceChannel.id)) { await i.reply({content:"Join the bot's voice channel to control music.",flags:MessageFlags.Ephemeral}); return; }
+  if (!voiceChannel.permissionsFor(i.client.user)?.has([PermissionFlagsBits.Connect,PermissionFlagsBits.Speak])) { await i.reply({content:"Bot needs Connect and Speak permissions.",flags:MessageFlags.Ephemeral}); return; }
+  await i.deferReply();
+  try {
+    let track: Track | undefined;
+    if (name === "play") {
+      const trackPromise = resolveTrack(i.options.getString("query",true));
+      connect(guildId,voiceChannel.id);
+      track = await trackPromise ?? undefined;
+      if (!track) throw new Error("Song not found");
+      track.requestedBy = i.user.id;
+    }
+    const value = name === "volume" ? i.options.getInteger("percent",true) : name === "loop" ? i.options.getString("mode",true) : name === "remove" ? i.options.getInteger("position",true)-1 : undefined;
+    await serialized(guildId,() => execute({guildId,action:name as MusicCommand["action"],track,value,userId:i.user.id,voiceChannelId:voiceChannel.id}));
+    if (track && q.state.current) {
+      const queued = q.state.current.id !== track.id || q.state.current.source !== track.source;
+      await i.editReply({content:queued ? `Added **${track.title}** to the queue.` : undefined,...playerCard(q.state.current,q.state.paused,q.state.upcoming.length,q.state.loop)});
+    } else {
+      await i.editReply(`/${name} done`);
+    }
+  } catch (e) { await i.editReply(e instanceof Error ? e.message : "Command failed"); }
+}
+client.on("interactionCreate", i => {
+  if (i.isChatInputCommand()) void handleInteraction(i).catch(console.error);
+  else if (i.isButton()) void handleButton(i).catch(console.error);
+});
+client.on(Events.MessageCreate, async (message: Message) => {
+  if (message.author.bot || !message.guildId || !client.user) return;
+  const mentioned = message.mentions.has(client.user.id);
+  if (!mentioned) return;
+  const cleaned = message.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "").trim();
+  const prompt = cleaned || "สวัสดี";
+  try {
+    if ("sendTyping" in message.channel) await message.channel.sendTyping();
+    const q = queueFor(message.guildId);
+    const { answer, showPlayer } = await handleAIRequest(message.guildId, message.author.id, message.author.username, prompt);
+    if (showPlayer && q.state.current) {
+      await message.reply({ content: answer.slice(0, 1900), ...playerCard(q.state.current, q.state.paused, q.state.upcoming.length, q.state.loop) });
+    } else {
+      await message.reply(answer.slice(0, 1900));
+    }
+  } catch (e) {
+    await message.reply(e instanceof Error ? e.message : "AI unavailable").catch(() => undefined);
+  }
+});
+client.once(Events.ClientReady, () => console.log(`Nexa ready as ${client.user?.tag}`));
+await subscriber.subscribe("nexa:commands");
+subscriber.on("message", (_channel: string, raw: string) => {
+  try {
+    const command = JSON.parse(raw) as MusicCommand;
+    if (!client.guilds.cache.has(command.guildId)) {
+      if (command.requestId) void redis.multi().rpush("nexa:result:" + command.requestId,JSON.stringify({ok:false,error:"Invite Nexa to this server first."})).expire("nexa:result:" + command.requestId,90).exec().catch(console.error);
+      return;
+    }
+    if (["stop","pause","skip","previous"].includes(command.action) || (command.action === "play" && command.value !== "queue")) {
+      streamAborts.get(command.guildId)?.abort();
+    }
+    void serialized(command.guildId, async () => {
+      let result: {ok:boolean; error?:string; state?:PlayerState};
+      try {
+        await execute(command);
+        result = {ok:true, state: queueFor(command.guildId).state};
+      } catch (error) {
+        console.error(error);
+        result = {ok:false, error:error instanceof Error ? error.message : "Playback failed", state: queueFor(command.guildId).state};
+      }
+      if (command.requestId) {
+        const key = "nexa:result:" + command.requestId;
+        await redis.multi().rpush(key,JSON.stringify(result)).expire(key,90).exec();
+      }
+    }).catch(console.error);
+  } catch (e) { console.error("Invalid command",e); }
+});
+await client.login(token);

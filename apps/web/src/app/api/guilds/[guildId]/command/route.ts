@@ -1,0 +1,61 @@
+import { randomUUID } from "node:crypto";
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { auth, canAccessGuild } from "@/lib/auth";
+import { redis } from "@/lib/redis";
+const bodySchema = z.object({
+  action: z.enum([
+    "play",
+    "pause",
+    "resume",
+    "skip",
+    "previous",
+    "stop",
+    "volume",
+    "shuffle",
+    "loop",
+    "remove",
+    "clear",
+    "join_channel",
+    "leave_channel",
+  ]),
+  track: z
+    .object({
+      id: z.string(),
+      title: z.string(),
+      artist: z.string(),
+      artwork: z.string().nullable(),
+      durationMs: z.number(),
+      streamUrl: z.string().url(),
+      requestedBy: z.string(),
+      source: z.enum(["itunes-preview", "youtube"]),
+    })
+    .refine(t => (t.source === "youtube" ? /^[\w-]{11}$/.test(t.id) : /^\d{1,20}$/.test(t.id)))
+    .optional(),
+  value: z.union([z.number(), z.string()]).optional(),
+  voiceChannelId: z.string().optional(),
+});
+export async function POST(request: Request, {params}:{params:Promise<{guildId:string}>}) {
+  const {guildId} = await params;
+  const session = await auth();
+  if (!session?.user) return NextResponse.json({error:"Unauthorized"},{status:401});
+  if (!await canAccessGuild(guildId)) return NextResponse.json({error:"Forbidden"},{status:403});
+  const origin = request.headers.get("origin");
+  if (origin && origin !== new URL(request.url).origin) return NextResponse.json({error:"Invalid origin"},{status:403});
+  const parsed = bodySchema.safeParse(await request.json().catch(()=>null));
+  if (!parsed.success) return NextResponse.json({error:"Invalid command"},{status:400});
+  if (parsed.data.action === "play" && !parsed.data.track) return NextResponse.json({error:"Track required"},{status:400});
+  const requestId = randomUUID();
+  const command = {...parsed.data,requestId,guildId,userId:(session as typeof session & {discordUserId?:string}).discordUserId ?? "web"};
+  const waiter = redis.duplicate();
+  try {
+    const subscribers = await redis.publish("nexa:commands",JSON.stringify(command));
+    if (!subscribers) return NextResponse.json({error:"Music bot is offline. Start the bot and try again."},{status:503});
+    const reply = await waiter.blpop("nexa:result:" + requestId,60);
+    if (!reply) return NextResponse.json({error:"The bot has not confirmed this command. Check the player before retrying."},{status:504});
+    const result = JSON.parse(reply[1]) as {ok:boolean;error?:string};
+    return NextResponse.json(result,{status:result.ok ? 200 : 422});
+  } catch {
+    return NextResponse.json({error:"Music service unavailable"},{status:503});
+  } finally { waiter.disconnect(); }
+}
