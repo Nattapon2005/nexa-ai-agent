@@ -4,9 +4,10 @@
   "workspaces": ["apps/*", "packages/*"],
   "scripts": {
     "dev": "concurrently -n web,bot -c green,cyan \"npm:dev -w @nexa/web\" \"npm:dev -w @nexa/bot\"",
+    "start": "concurrently -n web,bot -c green,cyan \"npm:start -w @nexa/web\" \"npm:start -w @nexa/bot\"",
     "dev:rust": "concurrently -n web,bot-rust -c green,yellow \"npm:dev -w @nexa/web\" \"npm:dev -w @nexa/bot-rust\"",
     "bot:rust": "npm run dev -w @nexa/bot-rust",
-    "build": "npm run build -w @nexa/web && npm run build -w @nexa/bot",
+    "build": "npm run build -w @nexa/web",
     "typecheck": "npm run typecheck -w @nexa/web && npm run typecheck -w @nexa/bot",
     "test": "node --import tsx --test packages/music/*.test.ts packages/voice/*.test.ts scripts/*.test.ts",
     "db:generate": "prisma generate --schema packages/database/prisma/schema.prisma",
