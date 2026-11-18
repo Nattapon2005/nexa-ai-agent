@@ -3,7 +3,7 @@ config({path:"../../.env.local"});
 config({path:"../../.env"});
 config({path:".env.local"});
 config({path:".env"});
-import { Readable } from "node:stream";
+import { Readable, PassThrough } from "node:stream";
 import { spawn, type ChildProcess } from "node:child_process";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, type ButtonInteraction, type ChatInputCommandInteraction, type Message } from "discord.js";
 import { AudioPlayerStatus, createAudioPlayer, createAudioResource, entersState, getVoiceConnection, joinVoiceChannel, NoSubscriberBehavior, StreamType, VoiceConnectionStatus, type AudioPlayer } from "@discordjs/voice";
@@ -102,6 +102,34 @@ function playerCard(track: Track, paused: boolean, queueLength: number, loop: Lo
   );
   return {embeds:[embed],components:[controls]};
 }
+async function fetchFallbackYouTubeStream(videoId: string, signal: AbortSignal): Promise<{ stream: Readable; inputType: StreamType } | null> {
+  const pipedInstances = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://pipedapi.r4fo.com",
+  ];
+  for (const base of pipedInstances) {
+    try {
+      const res = await fetch(`${base}/streams/${videoId}`, { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) });
+      if (!res.ok) continue;
+      const data = (await res.json()) as { audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }> };
+      const streams = (data.audioStreams ?? []).filter(s => s.url);
+      // Prefer webm/opus for zero-ffmpeg playback in @discordjs/voice
+      const opus = streams.find(s => s.mimeType?.includes("webm")) ?? streams[0];
+      if (!opus?.url) continue;
+      const audioRes = await fetch(opus.url, { signal });
+      if (!audioRes.ok || !audioRes.body) continue;
+      return {
+        stream: Readable.fromWeb(audioRes.body as never),
+        inputType: opus.mimeType?.includes("webm") ? StreamType.WebmOpus : StreamType.Arbitrary,
+      };
+    } catch {
+      // try next instance
+    }
+  }
+  return null;
+}
+
 async function start(guildId: string, track: Track): Promise<void> {
   const q = queueFor(guildId);
   const channelId = q.state.voiceChannelId;
@@ -119,21 +147,63 @@ async function start(guildId: string, track: Track): Promise<void> {
   }
   if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
 
-  let input: Readable;
+  let input!: Readable;
   let inputType = StreamType.Arbitrary;
   if (track.source === "youtube") {
     const child = spawn(
       ytDlpPath(),
-      ["--no-playlist","--no-warnings","--no-check-certificates","--no-cache-dir","--no-part","--buffer-size","16K","-f","bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio","-o","-",track.streamUrl],
-      {stdio:["ignore","pipe","pipe"],windowsHide:true}
+      [
+        "--no-playlist",
+        "--no-warnings",
+        "--no-check-certificates",
+        "--no-cache-dir",
+        "--no-part",
+        "--force-ipv4",
+        "--extractor-args", "youtube:player_client=android_vr,tv,ios",
+        "--buffer-size", "16K",
+        "-f", "bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio",
+        "-o", "-",
+        track.streamUrl,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
     );
     let streamError = "";
-    child.on("error",error => console.error("YouTube stream failed",error));
-    child.stderr.on("data",chunk => { streamError += String(chunk); if (streamError.length > 4000) streamError = streamError.slice(-4000); });
-    child.once("close",code => { if (code && streamProcesses.get(guildId) === child) console.error(`yt-dlp exited ${code}: ${streamError.trim() || "unknown error"}`); });
-    streamProcesses.set(guildId,child);
-    input = child.stdout;
-    inputType = StreamType.WebmOpus;
+    child.on("error", error => console.error("YouTube stream failed", error));
+    child.stderr.on("data", chunk => { streamError += String(chunk); if (streamError.length > 4000) streamError = streamError.slice(-4000); });
+    streamProcesses.set(guildId, child);
+
+    // Wait briefly to see if yt-dlp produces audio bytes or fails (e.g. cloud IP bot-check)
+    const ytDlpOk = await new Promise<boolean>(resolve => {
+      let settled = false;
+      const done = (ok: boolean) => { if (!settled) { settled = true; resolve(ok); } };
+      const timer = setTimeout(() => done(false), 6000);
+      child.stdout.once("data", (firstChunk: Buffer) => {
+        clearTimeout(timer);
+        const pass = new PassThrough();
+        pass.write(firstChunk);
+        child.stdout.pipe(pass);
+        input = pass;
+        inputType = StreamType.WebmOpus;
+        done(true);
+      });
+      child.once("close", code => {
+        clearTimeout(timer);
+        if (code && streamProcesses.get(guildId) === child) {
+          console.error(`yt-dlp exited ${code}: ${streamError.trim() || "unknown error"}`);
+        }
+        done(false);
+      });
+    });
+
+    if (!ytDlpOk) {
+      if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
+      try { child.kill("SIGKILL"); } catch {}
+      console.warn(`[bot] yt-dlp failed/timed out on cloud IP, trying fallback audio stream for ${track.id}...`);
+      const fb = await fetchFallbackYouTubeStream(track.id, controller.signal);
+      if (!fb) throw new Error("YouTube audio stream unavailable (cloud IP blocked)");
+      input = fb.stream;
+      inputType = fb.inputType;
+    }
   } else {
     const timeoutSignal = AbortSignal.timeout(8000);
     const signal = AbortSignal.any ? AbortSignal.any([controller.signal, timeoutSignal]) : timeoutSignal;
