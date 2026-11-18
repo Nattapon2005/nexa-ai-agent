@@ -389,51 +389,46 @@ export async function searchTracks(query: string, limit = 12): Promise<Track[]> 
     return cached.tracks.slice(0, limit);
   }
 
+  // Always prioritize real YouTube tracks so "Song in Discord" plays the 100% exact full song!
+  const ytPromise = searchYouTubeTracks(term, Math.min(limit, 6));
+
   const url = new URL("https://itunes.apple.com/search");
   url.searchParams.set("term", term);
   url.searchParams.set("entity", "song");
   url.searchParams.set("limit", String(Math.min(limit, 25)));
 
-  const ytCount = limit <= 1 ? 1 : Math.min(4, limit);
-  const ytPromise = searchYouTubeTracks(term, ytCount);
-
   let itunesTracks: Track[] = [];
-  let itunesFailed = false;
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(5000) });
-    if (!r.ok) throw new Error("Music search unavailable");
-    const data = await r.json() as { results?: Array<Record<string, unknown>> };
-    itunesTracks = (data.results ?? []).filter(x => typeof x.previewUrl === "string").map(x => cacheTrack({
-      id: String(x.trackId), title: String(x.trackName ?? "Untitled"), artist: String(x.artistName ?? "Unknown"),
-      artwork: typeof x.artworkUrl100 === "string" ? x.artworkUrl100.replace("100x100", "600x600") : null,
-      durationMs: Number(x.trackTimeMillis) > 0 ? Number(x.trackTimeMillis) : 30000, streamUrl: String(x.previewUrl), requestedBy: "", source: "itunes-preview" as const
-    }));
-  } catch {
-    itunesFailed = true;
-  }
+    const r = await fetch(url, { signal: AbortSignal.timeout(3500) });
+    if (r.ok) {
+      const data = await r.json() as { results?: Array<Record<string, unknown>> };
+      itunesTracks = (data.results ?? []).filter(x => typeof x.previewUrl === "string").map(x => cacheTrack({
+        id: String(x.trackId), title: String(x.trackName ?? "Untitled"), artist: String(x.artistName ?? "Unknown"),
+        artwork: typeof x.artworkUrl100 === "string" ? x.artworkUrl100.replace("100x100", "600x600") : null,
+        durationMs: Number(x.trackTimeMillis) > 0 ? Number(x.trackTimeMillis) : 30000, streamUrl: String(x.previewUrl), requestedBy: "", source: "itunes-preview" as const
+      }));
+    }
+  } catch {}
 
-  if (itunesTracks.length > 0) {
-    // Warm cache with YouTube tracks in background without blocking real-time response
-    void ytPromise.then(ytTracks => {
-      if (ytTracks.length > 0) {
-        const merged = [...itunesTracks, ...ytTracks].slice(0, Math.max(limit, 12));
-        searchCache.set(cacheKey, { tracks: merged, expiresAt: Date.now() + 300_000 });
+  const ytTracks = await ytPromise.catch(() => []);
+  const combined = [...ytTracks, ...itunesTracks];
+
+  if (combined.length > 0) {
+    const deduped: Track[] = [];
+    const seen = new Set<string>();
+    for (const t of combined) {
+      const k = `${t.title.toLowerCase().trim()}:${t.artist.toLowerCase().trim()}:${t.source}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        deduped.push(t);
       }
-    }).catch(() => undefined);
-    const immediate = itunesTracks.slice(0, limit);
-    searchCache.set(cacheKey, { tracks: immediate, expiresAt: Date.now() + 300_000 });
-    return immediate;
+    }
+    const finalTracks = deduped.slice(0, limit);
+    searchCache.set(cacheKey, { tracks: finalTracks, expiresAt: Date.now() + 300_000 });
+    return finalTracks;
   }
 
-  const ytTracks = await ytPromise;
-  if (!ytTracks.length && itunesFailed) {
-    throw new Error("Music search unavailable");
-  }
-  const result = ytTracks.slice(0, limit);
-  if (result.length > 0) {
-    searchCache.set(cacheKey, { tracks: result, expiresAt: Date.now() + 300_000 });
-  }
-  return result;
+  return [];
 }
 
 export async function lookupTrack(id: string, source: Track["source"] = "itunes-preview"): Promise<Track | null> {
