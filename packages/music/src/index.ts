@@ -297,7 +297,7 @@ export async function searchTracks(query: string, limit = 12): Promise<Track[]> 
     itunesTracks = (data.results ?? []).filter(x => typeof x.previewUrl === "string").map(x => cacheTrack({
       id: String(x.trackId), title: String(x.trackName ?? "Untitled"), artist: String(x.artistName ?? "Unknown"),
       artwork: typeof x.artworkUrl100 === "string" ? x.artworkUrl100.replace("100x100", "600x600") : null,
-      durationMs: 30000, streamUrl: String(x.previewUrl), requestedBy: "", source: "itunes-preview" as const
+      durationMs: Number(x.trackTimeMillis) > 0 ? Number(x.trackTimeMillis) : 30000, streamUrl: String(x.previewUrl), requestedBy: "", source: "itunes-preview" as const
     }));
   } catch {
     itunesFailed = true;
