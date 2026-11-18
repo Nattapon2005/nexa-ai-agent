@@ -152,3 +152,37 @@
         opacity: 0.35;
     }
 }
+
+@media (max-width: 700px) {
+    .chat-card {
+        height: calc(100dvh - 235px);
+        min-height: 360px;
+        border-radius: 12px;
+    }
+    .chat-heading {
+        padding: 14px 16px;
+        gap: 10px;
+        flex-wrap: wrap;
+    }
+    .chat-messages {
+        padding: 16px;
+        gap: 12px;
+    }
+    .chat-message {
+        max-width: 90%;
+        font-size: 13px;
+        padding: 10px 13px;
+    }
+    .chat-input {
+        padding: 12px;
+        gap: 8px;
+    }
+    .chat-input input {
+        padding: 10px 12px;
+        font-size: 14px;
+    }
+    .chat-input button {
+        width: 40px;
+        min-height: 40px;
+    }
+}
