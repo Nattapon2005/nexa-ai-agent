@@ -128,7 +128,6 @@ async function transcodeBufferToOggOpus(audioBuffer: Buffer, volumePercent: numb
       "-hide_banner",
       "-loglevel", "error",
       "-i", "pipe:0",
-      "-af", `volume=${vol}`,
       "-c:a", "libopus",
       "-b:a", "96k",
       "-vbr", "on",
@@ -437,7 +436,6 @@ async function fetchSoundCloudFullStream(
         "-hide_banner",
         "-loglevel", "error",
         "-i", "pipe:0",
-        "-af", `volume=${vol}`,
         "-c:a", "libopus",
         "-b:a", "96k",
         "-vbr", "on",
@@ -784,7 +782,8 @@ async function start(guildId: string, track: Track): Promise<void> {
         "--no-cache-dir",
         "--no-part",
         "--force-ipv4",
-        "--extractor-args", "youtube:player_client=android_vr,tv,ios",
+        "--js-runtimes", "node",
+        "--extractor-args", cookiesPath ? "youtube:player_client=tv,web,mweb" : "youtube:player_client=android_vr,tv,ios",
         "--buffer-size", "16K",
         "-f", "bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio",
         "-o", "-",
@@ -799,10 +798,11 @@ async function start(guildId: string, track: Track): Promise<void> {
       child.stderr.on("data", chunk => { streamError += String(chunk); if (streamError.length > 4000) streamError = streamError.slice(-4000); });
       streamProcesses.set(guildId, child);
 
+      const waitTimeout = cookiesPath ? 10000 : 5000;
       ytDlpOk = await new Promise<boolean>(resolve => {
         let settled = false;
         const done = (ok: boolean) => { if (!settled) { settled = true; resolve(ok); } };
-        const timer = setTimeout(() => done(false), 5000);
+        const timer = setTimeout(() => done(false), waitTimeout);
         child.stdout.once("data", (firstChunk: Buffer) => {
           clearTimeout(timer);
           const pass = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
@@ -863,7 +863,8 @@ async function start(guildId: string, track: Track): Promise<void> {
       inputType = StreamType.OggOpus;
     }
   }
-  const resource = createAudioResource(input, { inlineVolume: false, inputType });
+  const resource = createAudioResource(input, { inlineVolume: true, inputType });
+  resource.volume?.setVolume(q.state.volume / 100);
   player.play(resource);
   if (q.state.paused) {
     player.pause(true);
@@ -1384,6 +1385,12 @@ subscriber.on("message", (_channel: string, raw: string) => {
     } else if (command.action === "stop") {
       streamAborts.get(command.guildId)?.abort();
       stopPlayer(command.guildId);
+    } else if (command.action === "volume") {
+      const v = Number(command.value);
+      if (Number.isFinite(v) && v >= 0 && v <= 100) {
+        const st = players.get(command.guildId)?.state;
+        if (st && "resource" in st) st.resource.volume?.setVolume(v / 100);
+      }
     } else if (["skip","previous"].includes(command.action) || (command.action === "play" && command.value !== "queue")) {
       streamAborts.get(command.guildId)?.abort();
     }

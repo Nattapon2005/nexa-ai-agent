@@ -12,6 +12,7 @@ import ProfileCard from "./ProfileCard";
 
 const AIChat = dynamic(() => import("./AIChat"));
 const AdminPanel = dynamic(() => import("./AdminPanel"));
+const SystemStatusPanel = dynamic(() => import("./SystemStatusPanel"));
 
 type Props = {
   adminMode: boolean;
@@ -181,13 +182,14 @@ function Settings({ userName, isAdmin, volume, pending, onCommand, onVolumeChang
         <p>Voice search language: Thai. Say a song or artist name, then choose a result.</p>
         <p>Join the bot's Discord voice channel to control music.</p>
         <label>
-          Player volume
-          <input type="range" min="0" max="100" value={volume} disabled={pending}
+          Player volume ({volume}%) — ซิงค์ทั้งเซิร์ฟเวอร์แบบเรียลไทม์
+          <input type="range" min="0" max="100" value={volume}
             onChange={event => onVolumeChange(Number(event.target.value))}
             onPointerUp={() => onCommand("volume", undefined, volume)}
             onKeyUp={() => onCommand("volume", undefined, volume)} />
         </label>
       </section>
+      <SystemStatusPanel />
       <section id="appearance" className="profile-card">
         <span className="section-kicker">APPEARANCE</span>
         <h2>Made for the late-night queue.</h2>
