@@ -159,12 +159,27 @@ export default function WorkspaceViews(props: Props) {
       )}
 
       {!signedIn ? (
-        <div className="empty-hero">
-          <div className="hero-orbit"><Music2 size={60} /></div>
-          <h2>Music lives better together.</h2>
-          <p>Sign in with Discord to manage your server's player, queue, and song search.</p>
-          <button className="primary" onClick={() => signIn("discord")}>Continue with Discord</button>
-        </div>
+        <>
+          <div className="empty-hero">
+            <div className="hero-orbit"><Music2 size={60} /></div>
+            <h2>NEXA Audio Studio &amp; J.A.R.V.I.S. Control Center</h2>
+            <p>Web audio companion for managing music queues, real-time volume sync, and AI server assistance.</p>
+            <button className="primary" onClick={() => signIn("discord")}>เข้าสู่ระบบเพื่อใช้งาน (Connect Account)</button>
+            <div style={{ marginTop: 14, fontSize: 12, color: "#9ca3af", display: "flex", gap: 16, justifyContent: "center", flexWrap: "wrap" }}>
+              <span>🔒 ยืนยันตัวตนผ่านระบบ OAuth2 ทางการ (ไม่เก็บหรือถามรหัสผ่าน)</span>
+              <Link href="/terms" style={{ color: "#6ee7b7", textDecoration: "underline" }}>Terms of Service</Link>
+              <Link href="/privacy" style={{ color: "#6ee7b7", textDecoration: "underline" }}>Privacy Policy</Link>
+            </div>
+          </div>
+          <SystemStatusPanel
+            userId={null}
+            userName="Guest Visitor"
+            avatar={null}
+            guildId={null}
+            guildName={null}
+            activeTab="Landing"
+          />
+        </>
       ) : (
         <>
           {pending && <div className="notice" role="status">Sending {pending}...</div>}
