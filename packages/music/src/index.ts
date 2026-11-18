@@ -2,7 +2,8 @@ import type { PlayerState, Track, LoopMode } from "@nexa/shared";
 import { emptyState } from "@nexa/shared";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 const execFileAsync = promisify(execFile);
@@ -20,6 +21,63 @@ export function ytDlpPath(): string {
   const rootCandidate = path.resolve(process.cwd(), `.tools/${binName}`);
   return existsSync(rootCandidate) ? rootCandidate : "yt-dlp";
 }
+
+/**
+ * Resolves YouTube Netscape cookies file path from:
+ * 1. YT_COOKIES_FILE env var
+ * 2. Render Secret Files mounts (/etc/secrets/cookies.txt, /etc/secrets/yt-cookies.txt)
+ * 3. Local root cookies.txt
+ * 4. YT_COOKIES env var (raw text or base64) written to tmpdir
+ */
+export function getYtCookiesPath(): string | null {
+  if (process.env.YT_COOKIES_FILE && existsSync(process.env.YT_COOKIES_FILE)) {
+    return process.env.YT_COOKIES_FILE;
+  }
+
+  const secretCandidates = [
+    "/etc/secrets/cookies.txt",
+    "/etc/secrets/yt-cookies.txt",
+    "/etc/secrets/youtube.com_cookies.txt",
+    path.resolve(process.cwd(), "cookies.txt"),
+    path.resolve(process.cwd(), "../../cookies.txt"),
+  ];
+
+  for (const sp of secretCandidates) {
+    if (existsSync(sp)) {
+      try {
+        const stats = statSync(sp);
+        if (stats.size > 20) return sp;
+      } catch {}
+    }
+  }
+
+  const raw = process.env.YT_COOKIES?.trim();
+  if (!raw) return null;
+
+  try {
+    let cookieContent = raw;
+    // Decode if base64 encoded
+    if (!raw.includes("\n") && !raw.includes("\t") && raw.length > 50 && !raw.startsWith("#")) {
+      try {
+        const decoded = Buffer.from(raw, "base64").toString("utf8");
+        if (decoded.includes("youtube.com") || decoded.includes("HttpOnly")) {
+          cookieContent = decoded;
+        }
+      } catch {}
+    }
+    // Handle escaped newlines from web dashboard input
+    if (cookieContent.includes("\\n") && !cookieContent.includes("\n")) {
+      cookieContent = cookieContent.replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+    }
+
+    const cookiePath = path.join(tmpdir(), "nexa-yt-cookies.txt");
+    writeFileSync(cookiePath, cookieContent, "utf8");
+    return cookiePath;
+  } catch {
+    return null;
+  }
+}
+
 export function youtubeVideoId(input: string): string | null {
   let url: URL;
   try { url = new URL(input); } catch { return null; }

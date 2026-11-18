@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { redis } from "@/lib/redis";
 import { db } from "@nexa/database";
+import { getYtCookiesPath } from "@nexa/music";
 
 export const dynamic = "force-dynamic";
 
@@ -55,14 +56,15 @@ export async function GET() {
   }
 
   // 3. YouTube Direct Audio Engine
-  const hasYtCookies = Boolean(process.env.YT_COOKIES?.trim());
+  const cookiePath = getYtCookiesPath();
+  const hasYtCookies = Boolean(cookiePath);
   checks.push({
     id: "audio",
     name: "Discord High-Fidelity Audio Engine (48kHz Opus)",
     status: hasYtCookies ? "operational" : "degraded",
     detail: hasYtCookies
-      ? "เชื่อมต่อ YouTube Cookies + FFmpeg OggOpus พร้อมดึงเสียงตรงจากลิงก์ YouTube 100%"
-      : "กำลังทำงานในโหมดสำรอง (ยังไม่ได้ตั้งค่า YT_COOKIES อาจทำให้บางลิงก์ YouTube ดึงเวอร์ชันสำรองแทน)",
+      ? `เชื่อมต่อ YouTube Cookies (${cookiePath?.includes("secrets") ? "Render Secret File" : "YT_COOKIES"}) + FFmpeg OggOpus ดึงเสียงตรงจากลิงก์ YouTube 100%`
+      : "กำลังทำงานในโหมดสำรอง (ยังไม่ได้ตั้งค่า YouTube Cookies อาจทำให้บางลิงก์ YouTube ดึงเวอร์ชันสำรองแทน)",
   });
 
   // 4. AI Assistant Brain
@@ -118,3 +120,4 @@ export async function GET() {
     ],
   });
 }
+

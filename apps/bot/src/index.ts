@@ -12,7 +12,7 @@ import ffmpegStatic from "ffmpeg-static";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, type ButtonInteraction, type ChatInputCommandInteraction, type Message } from "discord.js";
 import { AudioPlayerStatus, createAudioPlayer, createAudioResource, entersState, getVoiceConnection, joinVoiceChannel, NoSubscriberBehavior, StreamType, VoiceConnectionStatus, type AudioPlayer } from "@discordjs/voice";
 import { Redis } from "ioredis";
-import { GuildQueue, lookupTrack, resolveTrack, ytDlpPath } from "@nexa/music";
+import { GuildQueue, getYtCookiesPath, lookupTrack, resolveTrack, ytDlpPath } from "@nexa/music";
 import { askAI, parseAICommand } from "@nexa/ai";
 import { parseVoiceIntent, transcribePcm } from "@nexa/voice";
 import { db } from "@nexa/database";
@@ -105,17 +105,6 @@ function playerCard(track: Track, paused: boolean, queueLength: number, loop: Lo
     new ButtonBuilder().setCustomId("music:loop").setLabel(`Repeat: ${loop === "song" ? "One" : loop === "queue" ? "Queue" : "Off"}`).setEmoji(loop === "song" ? "🔂" : "🔁").setStyle(loop === "off" ? ButtonStyle.Secondary : ButtonStyle.Success),
   );
   return {embeds:[embed],components:[controls]};
-}
-function getYtCookiesPath(): string | null {
-  const raw = process.env.YT_COOKIES?.trim();
-  if (!raw) return null;
-  try {
-    const cookiePath = path.join(tmpdir(), "nexa-yt-cookies.txt");
-    writeFileSync(cookiePath, raw, "utf8");
-    return cookiePath;
-  } catch {
-    return null;
-  }
 }
 
 async function transcodeBufferToOggOpus(audioBuffer: Buffer, volumePercent: number): Promise<Readable> {
@@ -783,7 +772,7 @@ async function start(guildId: string, track: Track): Promise<void> {
         "--no-part",
         "--force-ipv4",
         "--js-runtimes", "node",
-        "--extractor-args", cookiesPath ? "youtube:player_client=tv,web,mweb" : "youtube:player_client=android_vr,tv,ios",
+        "--extractor-args", cookiesPath ? "youtube:player_client=web,mweb,tv" : "youtube:player_client=android_vr,tv,ios",
         "--buffer-size", "16K",
         "-f", "bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio",
         "-o", "-",

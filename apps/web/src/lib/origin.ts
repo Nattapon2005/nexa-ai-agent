@@ -37,3 +37,4 @@ export function isValidOrigin(request: Request): boolean {
 
   return allowed.has(origin);
 }
+
