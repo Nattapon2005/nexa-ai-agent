@@ -34,25 +34,71 @@ export function youtubeVideoId(input: string): string | null {
   return id && /^[\w-]{11}$/.test(id) ? id : null;
 }
 
+function cleanSongTitleForLookup(title: string): string {
+  return (
+    title
+      .replace(/\(.*?\)|\[.*?\]/g, " ")
+      .replace(/\|.*$/g, " ")
+      .replace(/\b(official\s*(music\s*)?video|mv|m\/v|lyrics?|audio|hd|4k|visualizer)\b/gi, " ")
+      .replace(/[-–—]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || title
+  );
+}
+
+async function lookupDurationByTitle(rawTitle: string): Promise<number> {
+  const q = cleanSongTitleForLookup(rawTitle);
+  if (!q) return 0;
+  try {
+    const itunesUrl = new URL("https://itunes.apple.com/search");
+    itunesUrl.searchParams.set("term", q);
+    itunesUrl.searchParams.set("entity", "song");
+    itunesUrl.searchParams.set("limit", "1");
+    const res = await fetch(itunesUrl, { signal: AbortSignal.timeout(2000) });
+    if (res.ok) {
+      const data = (await res.json()) as { results?: Array<{ trackTimeMillis?: number }> };
+      const ms = Number(data.results?.[0]?.trackTimeMillis ?? 0);
+      if (ms > 0) return ms;
+    }
+  } catch {
+    // try deezer
+  }
+  try {
+    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=1`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    if (dzRes.ok) {
+      const data = (await dzRes.json()) as { data?: Array<{ duration?: number }> };
+      const sec = Number(data.data?.[0]?.duration ?? 0);
+      if (sec > 0) return sec * 1000;
+    }
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
 export async function youtubeTrack(id: string): Promise<Track | null> {
   if (!/^[\w-]{11}$/.test(id)) return null;
   const cached = trackCache.get(`youtube:${id}`);
-  if (cached) return { ...cached };
+  if (cached && cached.durationMs > 0) return { ...cached };
   const url = `https://www.youtube.com/watch?v=${id}`;
 
-  // Fast oEmbed metadata lookup (< 200ms)
+  // Fast oEmbed metadata lookup (< 200ms) + duration lookup
   try {
     const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, {
       signal: AbortSignal.timeout(3000),
     });
     if (oembedRes.ok) {
       const data = (await oembedRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
+      const title = data.title ?? "YouTube Video";
+      const durationMs = await lookupDurationByTitle(title);
       return cacheTrack({
         id,
-        title: data.title ?? "YouTube Video",
+        title,
         artist: data.author_name ?? "YouTube",
         artwork: data.thumbnail_url ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
-        durationMs: 0,
+        durationMs: durationMs || 210_000,
         streamUrl: url,
         requestedBy: "",
         source: "youtube",

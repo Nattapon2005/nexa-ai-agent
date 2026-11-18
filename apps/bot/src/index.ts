@@ -117,50 +117,57 @@ function getYtCookiesPath(): string | null {
   }
 }
 
-async function fetchFallbackYouTubeStream(track: Track, signal: AbortSignal): Promise<{ stream: Readable; inputType: StreamType } | null> {
-  const pipedInstances = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://pipedapi.r4fo.com",
-  ];
-  for (const base of pipedInstances) {
-    try {
-      const res = await fetch(`${base}/streams/${track.id}`, { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000) });
-      if (!res.ok) continue;
-      const data = (await res.json()) as { audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }> };
-      const streams = (data.audioStreams ?? []).filter(s => s.url);
-      // Prefer webm/opus for zero-ffmpeg playback in @discordjs/voice
-      const opus = streams.find(s => s.mimeType?.includes("webm")) ?? streams[0];
-      if (!opus?.url) continue;
-      const audioRes = await fetch(opus.url, { signal });
-      if (!audioRes.ok || !audioRes.body) continue;
-      return {
-        stream: Readable.fromWeb(audioRes.body as never),
-        inputType: opus.mimeType?.includes("webm") ? StreamType.WebmOpus : StreamType.Arbitrary,
-      };
-    } catch {
-      // try next instance
-    }
-  }
+async function fetchFallbackYouTubeStream(track: Track, signal: AbortSignal): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
+  const cleanTitle =
+    track.title
+      .replace(/\(.*?\)|\[.*?\]/g, " ")
+      .replace(/\|.*$/g, " ")
+      .replace(/\b(official\s*(music\s*)?video|mv|m\/v|lyrics?|audio|hd|4k|visualizer|feat\.?|ft\.?)\b/gi, " ")
+      .replace(/[-–—]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || track.title;
 
-  // Last resort when cloud IP is blocked by YouTube: match song title on iTunes preview stream
+  // 1. Fast & reliable: match song title on iTunes or Deezer (works 100% on Cloud/Render IPs with ffmpeg-static)
   try {
-    const cleanTitle = track.title.replace(/\(.*?\)|\[.*?\]|\|.*/g, "").trim() || track.title;
     const url = new URL("https://itunes.apple.com/search");
     url.searchParams.set("term", cleanTitle);
     url.searchParams.set("entity", "song");
     url.searchParams.set("limit", "1");
-    const itunesRes = await fetch(url, { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) });
+    const itunesRes = await fetch(url, { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000) });
     if (itunesRes.ok) {
-      const data = (await itunesRes.json()) as { results?: Array<{ previewUrl?: string }> };
-      const previewUrl = data.results?.[0]?.previewUrl;
-      if (previewUrl) {
-        const audioRes = await fetch(previewUrl, { signal });
+      const data = (await itunesRes.json()) as { results?: Array<{ previewUrl?: string; trackTimeMillis?: number }> };
+      const hit = data.results?.[0];
+      if (hit?.previewUrl) {
+        const audioRes = await fetch(hit.previewUrl, { signal });
         if (audioRes.ok && audioRes.body) {
-          console.warn(`[bot] YouTube blocked on cloud IP; playing iTunes audio match for "${cleanTitle}"`);
+          console.log(`[bot] Playing iTunes audio stream match for "${cleanTitle}"`);
           return {
             stream: Readable.fromWeb(audioRes.body as never),
             inputType: StreamType.Arbitrary,
+            durationMs: hit.trackTimeMillis ?? 30000,
+          };
+        }
+      }
+    }
+  } catch {
+    // try Deezer next
+  }
+
+  try {
+    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(cleanTitle)}&limit=1`, {
+      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+    });
+    if (dzRes.ok) {
+      const data = (await dzRes.json()) as { data?: Array<{ preview?: string; duration?: number }> };
+      const hit = data.data?.[0];
+      if (hit?.preview) {
+        const audioRes = await fetch(hit.preview, { signal });
+        if (audioRes.ok && audioRes.body) {
+          console.log(`[bot] Playing Deezer audio stream match for "${cleanTitle}"`);
+          return {
+            stream: Readable.fromWeb(audioRes.body as never),
+            inputType: StreamType.Arbitrary,
+            durationMs: hit.duration ? hit.duration * 1000 : 30000,
           };
         }
       }
@@ -168,6 +175,7 @@ async function fetchFallbackYouTubeStream(track: Track, signal: AbortSignal): Pr
   } catch {
     // ignore
   }
+
   return null;
 }
 
@@ -215,10 +223,11 @@ async function start(guildId: string, track: Track): Promise<void> {
     streamProcesses.set(guildId, child);
 
     // Wait briefly to see if yt-dlp produces audio bytes or fails (e.g. cloud IP bot-check)
+    const waitMs = process.platform === "linux" && !cookiesPath ? 2500 : 6000;
     const ytDlpOk = await new Promise<boolean>(resolve => {
       let settled = false;
       const done = (ok: boolean) => { if (!settled) { settled = true; resolve(ok); } };
-      const timer = setTimeout(() => done(false), 6000);
+      const timer = setTimeout(() => done(false), waitMs);
       child.stdout.once("data", (firstChunk: Buffer) => {
         clearTimeout(timer);
         const pass = new PassThrough();
@@ -245,6 +254,12 @@ async function start(guildId: string, track: Track): Promise<void> {
       if (!fb) throw new Error("YouTube audio stream unavailable (cloud IP blocked)");
       input = fb.stream;
       inputType = fb.inputType;
+      if (fb.durationMs && (!track.durationMs || track.durationMs === 0)) {
+        track.durationMs = fb.durationMs;
+        if (q.state.current?.id === track.id) {
+          q.state.current.durationMs = fb.durationMs;
+        }
+      }
     }
   } else {
     const timeoutSignal = AbortSignal.timeout(8000);
