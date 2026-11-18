@@ -5,7 +5,7 @@ import "./workspace.css";
 import "./music-modes.css";
 import "./listening-polish.css";
 
-const siteUrl = process.env.NEXTAUTH_URL || "https://nexa-ai-agent-pyhr.onrender.com";
+const siteUrl = process.env.NEXTAUTH_URL || "https://nexa-music-app.onrender.com";
 
 export const viewport: Viewport = {
   width: "device-width",

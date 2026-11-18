@@ -1,7 +1,7 @@
 import type { MetadataRoute } from "next";
 
 export default function robots(): MetadataRoute.Robots {
-  const siteUrl = process.env.NEXTAUTH_URL || "https://nexa-ai-agent-pyhr.onrender.com";
+  const siteUrl = process.env.NEXTAUTH_URL || "https://nexa-music-app.onrender.com";
   return {
     rules: [
       {
