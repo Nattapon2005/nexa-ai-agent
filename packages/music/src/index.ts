@@ -40,34 +40,19 @@ export async function youtubeTrack(id: string): Promise<Track | null> {
   if (cached) return { ...cached };
   const url = `https://www.youtube.com/watch?v=${id}`;
 
-  // Fetch fast oEmbed metadata and watch page lengthSeconds in parallel (< 400ms)
+  // Fast oEmbed metadata lookup (< 200ms)
   try {
-    const [oembedRes, pageRes] = await Promise.all([
-      fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, {
-        signal: AbortSignal.timeout(4000),
-      }),
-      fetch(url, {
-        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" },
-        signal: AbortSignal.timeout(4000),
-      }).catch(() => null),
-    ]);
-
+    const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, {
+      signal: AbortSignal.timeout(3000),
+    });
     if (oembedRes.ok) {
       const data = (await oembedRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
-      let durationMs = 0;
-      if (pageRes?.ok) {
-        const html = await pageRes.text().catch(() => "");
-        const lenMatch = html.match(/"lengthSeconds":"(\d+)"/);
-        if (lenMatch?.[1]) {
-          durationMs = Number(lenMatch[1]) * 1000;
-        }
-      }
       return cacheTrack({
         id,
         title: data.title ?? "YouTube Video",
         artist: data.author_name ?? "YouTube",
         artwork: data.thumbnail_url ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
-        durationMs,
+        durationMs: 0,
         streamUrl: url,
         requestedBy: "",
         source: "youtube",

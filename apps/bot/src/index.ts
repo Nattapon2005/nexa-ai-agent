@@ -3,6 +3,9 @@ config({path:"../../.env.local"});
 config({path:"../../.env"});
 config({path:".env.local"});
 config({path:".env"});
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { Readable, PassThrough } from "node:stream";
 import { spawn, type ChildProcess } from "node:child_process";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, type ButtonInteraction, type ChatInputCommandInteraction, type Message } from "discord.js";
@@ -102,7 +105,19 @@ function playerCard(track: Track, paused: boolean, queueLength: number, loop: Lo
   );
   return {embeds:[embed],components:[controls]};
 }
-async function fetchFallbackYouTubeStream(videoId: string, signal: AbortSignal): Promise<{ stream: Readable; inputType: StreamType } | null> {
+function getYtCookiesPath(): string | null {
+  const raw = process.env.YT_COOKIES?.trim();
+  if (!raw) return null;
+  try {
+    const cookiePath = path.join(tmpdir(), "nexa-yt-cookies.txt");
+    writeFileSync(cookiePath, raw, "utf8");
+    return cookiePath;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFallbackYouTubeStream(track: Track, signal: AbortSignal): Promise<{ stream: Readable; inputType: StreamType } | null> {
   const pipedInstances = [
     "https://pipedapi.kavin.rocks",
     "https://pipedapi.adminforge.de",
@@ -110,7 +125,7 @@ async function fetchFallbackYouTubeStream(videoId: string, signal: AbortSignal):
   ];
   for (const base of pipedInstances) {
     try {
-      const res = await fetch(`${base}/streams/${videoId}`, { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) });
+      const res = await fetch(`${base}/streams/${track.id}`, { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000) });
       if (!res.ok) continue;
       const data = (await res.json()) as { audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }> };
       const streams = (data.audioStreams ?? []).filter(s => s.url);
@@ -126,6 +141,32 @@ async function fetchFallbackYouTubeStream(videoId: string, signal: AbortSignal):
     } catch {
       // try next instance
     }
+  }
+
+  // Last resort when cloud IP is blocked by YouTube: match song title on iTunes preview stream
+  try {
+    const cleanTitle = track.title.replace(/\(.*?\)|\[.*?\]|\|.*/g, "").trim() || track.title;
+    const url = new URL("https://itunes.apple.com/search");
+    url.searchParams.set("term", cleanTitle);
+    url.searchParams.set("entity", "song");
+    url.searchParams.set("limit", "1");
+    const itunesRes = await fetch(url, { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) });
+    if (itunesRes.ok) {
+      const data = (await itunesRes.json()) as { results?: Array<{ previewUrl?: string }> };
+      const previewUrl = data.results?.[0]?.previewUrl;
+      if (previewUrl) {
+        const audioRes = await fetch(previewUrl, { signal });
+        if (audioRes.ok && audioRes.body) {
+          console.warn(`[bot] YouTube blocked on cloud IP; playing iTunes audio match for "${cleanTitle}"`);
+          return {
+            stream: Readable.fromWeb(audioRes.body as never),
+            inputType: StreamType.Arbitrary,
+          };
+        }
+      }
+    }
+  } catch {
+    // ignore
   }
   return null;
 }
@@ -150,23 +191,24 @@ async function start(guildId: string, track: Track): Promise<void> {
   let input!: Readable;
   let inputType = StreamType.Arbitrary;
   if (track.source === "youtube") {
-    const child = spawn(
-      ytDlpPath(),
-      [
-        "--no-playlist",
-        "--no-warnings",
-        "--no-check-certificates",
-        "--no-cache-dir",
-        "--no-part",
-        "--force-ipv4",
-        "--extractor-args", "youtube:player_client=android_vr,tv,ios",
-        "--buffer-size", "16K",
-        "-f", "bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio",
-        "-o", "-",
-        track.streamUrl,
-      ],
-      { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
-    );
+    const ytdlpArgs = [
+      "--no-playlist",
+      "--no-warnings",
+      "--no-check-certificates",
+      "--no-cache-dir",
+      "--no-part",
+      "--force-ipv4",
+      "--extractor-args", "youtube:player_client=android_vr,tv,ios",
+      "--buffer-size", "16K",
+      "-f", "bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio",
+      "-o", "-",
+    ];
+    const cookiesPath = getYtCookiesPath();
+    if (cookiesPath) {
+      ytdlpArgs.push("--cookies", cookiesPath);
+    }
+    ytdlpArgs.push(track.streamUrl);
+    const child = spawn(ytDlpPath(), ytdlpArgs, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let streamError = "";
     child.on("error", error => console.error("YouTube stream failed", error));
     child.stderr.on("data", chunk => { streamError += String(chunk); if (streamError.length > 4000) streamError = streamError.slice(-4000); });
@@ -199,7 +241,7 @@ async function start(guildId: string, track: Track): Promise<void> {
       if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
       try { child.kill("SIGKILL"); } catch {}
       console.warn(`[bot] yt-dlp failed/timed out on cloud IP, trying fallback audio stream for ${track.id}...`);
-      const fb = await fetchFallbackYouTubeStream(track.id, controller.signal);
+      const fb = await fetchFallbackYouTubeStream(track, controller.signal);
       if (!fb) throw new Error("YouTube audio stream unavailable (cloud IP blocked)");
       input = fb.stream;
       inputType = fb.inputType;
