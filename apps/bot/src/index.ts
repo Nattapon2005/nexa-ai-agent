@@ -210,6 +210,11 @@ async function getSoundCloudClientId(signal: AbortSignal, forceRefresh = false):
   return cachedScClientId;
 }
 
+const scTrackCache = new Map<
+  string,
+  { title: string; duration: number; tcUrl: string; protocol: string; expiresAt: number }
+>();
+
 async function fetchSoundCloudFullStream(
   cleanTitle: string,
   guildId: string,
@@ -218,73 +223,91 @@ async function fetchSoundCloudFullStream(
 ): Promise<{ stream: Readable; inputType: StreamType; durationMs: number } | null> {
   try {
     let clientId = await getSoundCloudClientId(signal);
-    let searchRes = await fetch(
-      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanTitle)}&limit=10&client_id=${clientId}`,
-      { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500) },
-    );
-    if (searchRes.status === 401 || searchRes.status === 403) {
-      clientId = await getSoundCloudClientId(signal, true);
-      searchRes = await fetch(
+    const cacheKey = cleanTitle.toLowerCase();
+    let cachedMeta = scTrackCache.get(cacheKey);
+    if (cachedMeta && cachedMeta.expiresAt <= Date.now()) {
+      cachedMeta = undefined;
+    }
+
+    if (!cachedMeta) {
+      let searchRes = await fetch(
         `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanTitle)}&limit=10&client_id=${clientId}`,
         { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500) },
       );
+      if (searchRes.status === 401 || searchRes.status === 403) {
+        clientId = await getSoundCloudClientId(signal, true);
+        searchRes = await fetch(
+          `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanTitle)}&limit=10&client_id=${clientId}`,
+          { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500) },
+        );
+      }
+      if (!searchRes.ok) return null;
+
+      const data = (await searchRes.json()) as {
+        collection?: Array<{
+          title: string;
+          duration: number;
+          policy?: string;
+          media?: {
+            transcodings?: Array<{
+              url: string;
+              preset?: string;
+              snipped?: boolean;
+              format?: { protocol?: string; mime_type?: string };
+            }>;
+          };
+        }>;
+      };
+
+      const wantsRemix = /\b(remix|slowed|reverb|cover|nightcore|live)\b/i.test(cleanTitle);
+      const candidates = (data.collection ?? []).filter(
+        t =>
+          t.policy !== "SNIP" &&
+          t.duration >= 60_000 &&
+          t.duration <= 600_000 &&
+          t.media?.transcodings?.some(tr => !tr.snipped && (tr.format?.protocol === "progressive" || tr.format?.protocol === "hls")),
+      );
+      if (!candidates.length) return null;
+
+      candidates.sort((a, b) => {
+        const aPenalty = !wantsRemix && /\b(remix|slowed|reverb|cover|nightcore|frenchcore|rave)\b/i.test(a.title) ? 1 : 0;
+        const bPenalty = !wantsRemix && /\b(remix|slowed|reverb|cover|nightcore|frenchcore|rave)\b/i.test(b.title) ? 1 : 0;
+        return aPenalty - bPenalty;
+      });
+
+      const chosen = candidates[0]!;
+      const transcodings = chosen.media!.transcodings!.filter(x => !x.snipped);
+      const tc =
+        transcodings.find(x => x.format?.protocol === "progressive") ??
+        transcodings.find(x => x.format?.protocol === "hls" && x.preset?.startsWith("aac")) ??
+        transcodings.find(x => x.format?.protocol === "hls");
+      if (!tc) return null;
+
+      cachedMeta = {
+        title: chosen.title,
+        duration: chosen.duration,
+        tcUrl: tc.url,
+        protocol: tc.format?.protocol ?? "hls",
+        expiresAt: Date.now() + 3600_000,
+      };
+      if (scTrackCache.size >= 200) scTrackCache.delete(scTrackCache.keys().next().value!);
+      scTrackCache.set(cacheKey, cachedMeta);
     }
-    if (!searchRes.ok) return null;
 
-    const data = (await searchRes.json()) as {
-      collection?: Array<{
-        title: string;
-        duration: number;
-        policy?: string;
-        media?: {
-          transcodings?: Array<{
-            url: string;
-            preset?: string;
-            snipped?: boolean;
-            format?: { protocol?: string; mime_type?: string };
-          }>;
-        };
-      }>;
-    };
-
-    const wantsRemix = /\b(remix|slowed|reverb|cover|nightcore|live)\b/i.test(cleanTitle);
-    const candidates = (data.collection ?? []).filter(
-      t =>
-        t.policy !== "SNIP" &&
-        t.duration >= 60_000 &&
-        t.duration <= 600_000 &&
-        t.media?.transcodings?.some(tr => !tr.snipped && (tr.format?.protocol === "progressive" || tr.format?.protocol === "hls")),
-    );
-    if (!candidates.length) return null;
-
-    candidates.sort((a, b) => {
-      const aPenalty = !wantsRemix && /\b(remix|slowed|reverb|cover|nightcore|frenchcore|rave)\b/i.test(a.title) ? 1 : 0;
-      const bPenalty = !wantsRemix && /\b(remix|slowed|reverb|cover|nightcore|frenchcore|rave)\b/i.test(b.title) ? 1 : 0;
-      return aPenalty - bPenalty;
-    });
-
-    const chosen = candidates[0]!;
-    const transcodings = chosen.media!.transcodings!.filter(x => !x.snipped);
-    const tc =
-      transcodings.find(x => x.format?.protocol === "progressive") ??
-      transcodings.find(x => x.format?.protocol === "hls" && x.preset?.startsWith("aac")) ??
-      transcodings.find(x => x.format?.protocol === "hls");
-    if (!tc) return null;
-
-    const streamMetaRes = await fetch(`${tc.url}?client_id=${clientId}`, {
+    const streamMetaRes = await fetch(`${cachedMeta.tcUrl}?client_id=${clientId}`, {
       signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
     });
     if (!streamMetaRes.ok) return null;
     const { url: mediaUrl } = (await streamMetaRes.json()) as { url?: string };
     if (!mediaUrl) return null;
 
-    if (tc.format?.protocol === "progressive") {
+    if (cachedMeta.protocol === "progressive") {
       const audioRes = await fetch(mediaUrl, { signal });
       if (!audioRes.ok) return null;
       const buf = Buffer.from(await audioRes.arrayBuffer());
-      console.log(`[bot] Playing full-length SoundCloud progressive stream "${chosen.title}" (${Math.round(chosen.duration / 1000)}s) from 0:00`);
+      console.log(`[bot] Playing full-length SoundCloud progressive stream "${cachedMeta.title}" (${Math.round(cachedMeta.duration / 1000)}s) from 0:00`);
       const oggStream = await transcodeBufferToOggOpus(buf, volumePercent);
-      return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: chosen.duration };
+      return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: cachedMeta.duration };
     }
 
     // HLS (.m3u8) full-track stream from 0:00
@@ -325,11 +348,24 @@ async function fetchSoundCloudFullStream(
     child.stdout.pipe(pass);
     child.stdin.on("error", () => undefined);
 
-    // Fetch segments in batches of 4 in order (starting from segment 0 = 0:00) and pipe into ffmpeg
+    // Fetch first 2 URLs (init + segment 0 = 0:00) immediately for instant playback, then batches of 4
     void (async () => {
       try {
+        const firstCount = Math.min(2, segmentUrls.length);
+        const firstBuffers = await Promise.all(
+          segmentUrls.slice(0, firstCount).map(u =>
+            fetch(u, { signal })
+              .then(r => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+              .then(b => Buffer.from(b)),
+          ),
+        );
+        for (const buf of firstBuffers) {
+          if (signal.aborted || child.killed) return;
+          child.stdin.write(buf);
+        }
+
         const batchSize = 4;
-        for (let i = 0; i < segmentUrls.length; i += batchSize) {
+        for (let i = firstCount; i < segmentUrls.length; i += batchSize) {
           if (signal.aborted || child.killed) break;
           const batch = segmentUrls.slice(i, i + batchSize);
           const buffers = await Promise.all(
@@ -355,7 +391,7 @@ async function fetchSoundCloudFullStream(
       }
     })();
 
-    // Wait until first 48KB of OggOpus from 0:00 is ready in RAM (< 400ms)
+    // Wait until first 16KB of OggOpus from 0:00 is ready in RAM (< 150ms)
     await new Promise<void>(resolve => {
       let buffered = 0;
       let settled = false;
@@ -365,10 +401,10 @@ async function fetchSoundCloudFullStream(
           resolve();
         }
       };
-      const timer = setTimeout(done, 2500);
+      const timer = setTimeout(done, 2000);
       const onData = (chunk: Buffer) => {
         buffered += chunk.length;
-        if (buffered >= 48 * 1024) {
+        if (buffered >= 16 * 1024) {
           clearTimeout(timer);
           child.stdout.off("data", onData);
           done();
@@ -385,8 +421,8 @@ async function fetchSoundCloudFullStream(
       });
     });
 
-    console.log(`[bot] Playing full-length SoundCloud HLS stream "${chosen.title}" (${Math.round(chosen.duration / 1000)}s) from 0:00`);
-    return { stream: pass, inputType: StreamType.OggOpus, durationMs: chosen.duration };
+    console.log(`[bot] Playing full-length SoundCloud HLS stream "${cachedMeta.title}" (${Math.round(cachedMeta.duration / 1000)}s) from 0:00`);
+    return { stream: pass, inputType: StreamType.OggOpus, durationMs: cachedMeta.duration };
   } catch {
     return null;
   }
@@ -1091,7 +1127,18 @@ subscriber.on("message", (_channel: string, raw: string) => {
       if (command.requestId) void redis.multi().rpush("nexa:result:" + command.requestId,JSON.stringify({ok:false,error:"Invite Nexa to this server first."})).expire("nexa:result:" + command.requestId,90).exec().catch(console.error);
       return;
     }
-    if (["stop","pause","skip","previous"].includes(command.action) || (command.action === "play" && command.value !== "queue")) {
+    // Instant sub-millisecond hardware/player fast-path before entering async queue
+    if (command.action === "pause") {
+      players.get(command.guildId)?.pause(true);
+    } else if (command.action === "resume") {
+      const p = players.get(command.guildId);
+      if (p && (p.state.status === AudioPlayerStatus.Paused || p.state.status === AudioPlayerStatus.AutoPaused)) {
+        p.unpause();
+      }
+    } else if (command.action === "stop") {
+      streamAborts.get(command.guildId)?.abort();
+      stopPlayer(command.guildId);
+    } else if (["skip","previous"].includes(command.action) || (command.action === "play" && command.value !== "queue")) {
       streamAborts.get(command.guildId)?.abort();
     }
     void serialized(command.guildId, async () => {

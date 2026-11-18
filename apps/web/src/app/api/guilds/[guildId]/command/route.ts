@@ -36,18 +36,38 @@ const bodySchema = z.object({
   value: z.union([z.number(), z.string()]).optional(),
   voiceChannelId: z.string().optional(),
 });
+
+const waiterPool: Array<ReturnType<typeof redis.duplicate>> = [];
+function acquireWaiter() {
+  while (waiterPool.length > 0) {
+    const conn = waiterPool.pop()!;
+    if (conn.status === "ready" || conn.status === "connecting" || conn.status === "connect") {
+      return conn;
+    }
+    try { conn.disconnect(); } catch {}
+  }
+  return redis.duplicate();
+}
+function releaseWaiter(conn: ReturnType<typeof redis.duplicate>) {
+  if (waiterPool.length < 4 && (conn.status === "ready" || conn.status === "connect")) {
+    waiterPool.push(conn);
+  } else {
+    try { conn.disconnect(); } catch {}
+  }
+}
+
 export async function POST(request: Request, {params}:{params:Promise<{guildId:string}>}) {
   const {guildId} = await params;
   const session = await auth();
   if (!session?.user) return NextResponse.json({error:"Unauthorized"},{status:401});
-  if (!await canAccessGuild(guildId)) return NextResponse.json({error:"Forbidden"},{status:403});
+  if (!await canAccessGuild(guildId, session)) return NextResponse.json({error:"Forbidden"},{status:403});
   if (!isValidOrigin(request)) return NextResponse.json({error:"Invalid origin"},{status:403});
   const parsed = bodySchema.safeParse(await request.json().catch(()=>null));
   if (!parsed.success) return NextResponse.json({error:"Invalid command"},{status:400});
   if (parsed.data.action === "play" && !parsed.data.track) return NextResponse.json({error:"Track required"},{status:400});
   const requestId = randomUUID();
   const command = {...parsed.data,requestId,guildId,userId:(session as typeof session & {discordUserId?:string}).discordUserId ?? "web"};
-  const waiter = redis.duplicate();
+  const waiter = acquireWaiter();
   try {
     const subscribers = await redis.publish("nexa:commands",JSON.stringify(command));
     if (!subscribers) return NextResponse.json({error:"Music bot is offline. Start the bot and try again."},{status:503});
@@ -57,5 +77,5 @@ export async function POST(request: Request, {params}:{params:Promise<{guildId:s
     return NextResponse.json(result,{status:result.ok ? 200 : 422});
   } catch {
     return NextResponse.json({error:"Music service unavailable"},{status:503});
-  } finally { waiter.disconnect(); }
+  } finally { releaseWaiter(waiter); }
 }

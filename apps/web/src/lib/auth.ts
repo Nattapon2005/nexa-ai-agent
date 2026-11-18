@@ -36,8 +36,8 @@ export { isGuildAdmin } from "./guild-permissions";
 const guildCache = new Map<string, { guilds: DiscordGuild[]; expiresAt: number }>();
 const guildInflight = new Map<string, Promise<DiscordGuild[]>>();
 
-export async function memberGuilds(): Promise<DiscordGuild[]> {
-  const session = await auth() as Awaited<ReturnType<typeof auth>> & { discordAccessToken?: string };
+export async function memberGuilds(existingSession?: unknown): Promise<DiscordGuild[]> {
+  const session = (existingSession ?? (await auth())) as (Awaited<ReturnType<typeof auth>> & { discordAccessToken?: string }) | null;
   const token = session?.discordAccessToken;
   if (!token) {
     console.warn("[memberGuilds] No discordAccessToken found in session");
@@ -64,7 +64,7 @@ export async function memberGuilds(): Promise<DiscordGuild[]> {
         return cached?.guilds ?? [];
       }
       const guilds = await res.json() as DiscordGuild[];
-      guildCache.set(token, { guilds, expiresAt: Date.now() + 60_000 });
+      guildCache.set(token, { guilds, expiresAt: Date.now() + 900_000 });
       return guilds;
     } catch (err) {
       console.error("[memberGuilds] Error fetching guilds from Discord:", err);
@@ -77,6 +77,6 @@ export async function memberGuilds(): Promise<DiscordGuild[]> {
   guildInflight.set(token, request);
   return request;
 }
-export async function managedGuilds() { return (await memberGuilds()).filter(isGuildAdmin); }
-export async function canManageGuild(guildId: string) { return (await managedGuilds()).some(g => g.id === guildId); }
-export async function canAccessGuild(guildId: string) { return (await memberGuilds()).some(g => g.id === guildId); }
+export async function managedGuilds(session?: unknown) { return (await memberGuilds(session)).filter(isGuildAdmin); }
+export async function canManageGuild(guildId: string, session?: unknown) { return (await managedGuilds(session)).some(g => g.id === guildId); }
+export async function canAccessGuild(guildId: string, session?: unknown) { return (await memberGuilds(session)).some(g => g.id === guildId); }
