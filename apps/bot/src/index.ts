@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, PassThrough } from "node:stream";
 import { spawn, type ChildProcess } from "node:child_process";
+import ffmpegStatic from "ffmpeg-static";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, type ButtonInteraction, type ChatInputCommandInteraction, type Message } from "discord.js";
 import { AudioPlayerStatus, createAudioPlayer, createAudioResource, entersState, getVoiceConnection, joinVoiceChannel, NoSubscriberBehavior, StreamType, VoiceConnectionStatus, type AudioPlayer } from "@discordjs/voice";
 import { Redis } from "ioredis";
@@ -117,7 +118,69 @@ function getYtCookiesPath(): string | null {
   }
 }
 
-async function fetchFallbackYouTubeStream(track: Track, signal: AbortSignal): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
+async function transcodeBufferToOggOpus(audioBuffer: Buffer, volumePercent: number): Promise<Readable> {
+  const ffmpegBin = (typeof ffmpegStatic === "string" && ffmpegStatic) ? ffmpegStatic : "ffmpeg";
+  const vol = Math.max(0, Math.min(2, volumePercent / 100)).toFixed(2);
+  const pass = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
+  const child = spawn(
+    ffmpegBin,
+    [
+      "-hide_banner",
+      "-loglevel", "error",
+      "-i", "pipe:0",
+      "-af", `volume=${vol}`,
+      "-c:a", "libopus",
+      "-b:a", "96k",
+      "-vbr", "on",
+      "-compression_level", "5",
+      "-frame_duration", "20",
+      "-application", "audio",
+      "-ar", "48000",
+      "-ac", "2",
+      "-f", "ogg",
+      "pipe:1",
+    ],
+    { stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
+  );
+
+  child.stdout.pipe(pass);
+  child.stdin.on("error", () => undefined);
+  child.stdin.end(audioBuffer);
+
+  // Pre-buffer at least 48KB (or until EOF) in RAM so 0.1 vCPU throttling never causes audio dropouts
+  await new Promise<void>(resolve => {
+    let buffered = 0;
+    let settled = false;
+    const done = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const timer = setTimeout(done, 1500);
+    const onData = (chunk: Buffer) => {
+      buffered += chunk.length;
+      if (buffered >= 48 * 1024) {
+        clearTimeout(timer);
+        child.stdout.off("data", onData);
+        done();
+      }
+    };
+    child.stdout.on("data", onData);
+    child.once("close", () => {
+      clearTimeout(timer);
+      done();
+    });
+    child.once("error", () => {
+      clearTimeout(timer);
+      done();
+    });
+  });
+
+  return pass;
+}
+
+async function fetchFallbackYouTubeStream(track: Track, volumePercent: number, signal: AbortSignal): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
   const cleanTitle =
     track.title
       .replace(/\(.*?\)|\[.*?\]/g, " ")
@@ -127,7 +190,7 @@ async function fetchFallbackYouTubeStream(track: Track, signal: AbortSignal): Pr
       .replace(/\s+/g, " ")
       .trim() || track.title;
 
-  // 1. Fast & reliable: match song title on iTunes or Deezer (works 100% on Cloud/Render IPs with ffmpeg-static)
+  // 1. Fast & reliable: match song title on iTunes or Deezer, download to RAM buffer, and hardware/C-transcode to OggOpus
   try {
     const url = new URL("https://itunes.apple.com/search");
     url.searchParams.set("term", cleanTitle);
@@ -139,11 +202,13 @@ async function fetchFallbackYouTubeStream(track: Track, signal: AbortSignal): Pr
       const hit = data.results?.[0];
       if (hit?.previewUrl) {
         const audioRes = await fetch(hit.previewUrl, { signal });
-        if (audioRes.ok && audioRes.body) {
-          console.log(`[bot] Playing iTunes audio stream match for "${cleanTitle}"`);
+        if (audioRes.ok) {
+          const buf = Buffer.from(await audioRes.arrayBuffer());
+          console.log(`[bot] Playing pre-buffered iTunes OggOpus stream for "${cleanTitle}" (${buf.length} bytes)`);
+          const oggStream = await transcodeBufferToOggOpus(buf, volumePercent);
           return {
-            stream: Readable.fromWeb(audioRes.body as never),
-            inputType: StreamType.Arbitrary,
+            stream: oggStream,
+            inputType: StreamType.OggOpus,
             durationMs: hit.trackTimeMillis ?? 30000,
           };
         }
@@ -162,11 +227,13 @@ async function fetchFallbackYouTubeStream(track: Track, signal: AbortSignal): Pr
       const hit = data.data?.[0];
       if (hit?.preview) {
         const audioRes = await fetch(hit.preview, { signal });
-        if (audioRes.ok && audioRes.body) {
-          console.log(`[bot] Playing Deezer audio stream match for "${cleanTitle}"`);
+        if (audioRes.ok) {
+          const buf = Buffer.from(await audioRes.arrayBuffer());
+          console.log(`[bot] Playing pre-buffered Deezer OggOpus stream for "${cleanTitle}" (${buf.length} bytes)`);
+          const oggStream = await transcodeBufferToOggOpus(buf, volumePercent);
           return {
-            stream: Readable.fromWeb(audioRes.body as never),
-            inputType: StreamType.Arbitrary,
+            stream: oggStream,
+            inputType: StreamType.OggOpus,
             durationMs: hit.duration ? hit.duration * 1000 : 30000,
           };
         }
@@ -230,7 +297,7 @@ async function start(guildId: string, track: Track): Promise<void> {
       const timer = setTimeout(() => done(false), waitMs);
       child.stdout.once("data", (firstChunk: Buffer) => {
         clearTimeout(timer);
-        const pass = new PassThrough();
+        const pass = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
         pass.write(firstChunk);
         child.stdout.pipe(pass);
         input = pass;
@@ -250,7 +317,7 @@ async function start(guildId: string, track: Track): Promise<void> {
       if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
       try { child.kill("SIGKILL"); } catch {}
       console.warn(`[bot] yt-dlp failed/timed out on cloud IP, trying fallback audio stream for ${track.id}...`);
-      const fb = await fetchFallbackYouTubeStream(track, controller.signal);
+      const fb = await fetchFallbackYouTubeStream(track, q.state.volume, controller.signal);
       if (!fb) throw new Error("YouTube audio stream unavailable (cloud IP blocked)");
       input = fb.stream;
       inputType = fb.inputType;
@@ -265,12 +332,13 @@ async function start(guildId: string, track: Track): Promise<void> {
     const timeoutSignal = AbortSignal.timeout(8000);
     const signal = AbortSignal.any ? AbortSignal.any([controller.signal, timeoutSignal]) : timeoutSignal;
     const response = await fetch(track.streamUrl, { signal });
-    if (!response.ok || !response.body) throw new Error("Preview stream unavailable");
+    if (!response.ok) throw new Error("Preview stream unavailable");
+    const buf = Buffer.from(await response.arrayBuffer());
     if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
-    input = Readable.fromWeb(response.body as never);
+    input = await transcodeBufferToOggOpus(buf, q.state.volume);
+    inputType = StreamType.OggOpus;
   }
-  const resource = createAudioResource(input, { inlineVolume: true, inputType });
-  resource.volume?.setVolume(q.state.volume / 100);
+  const resource = createAudioResource(input, { inlineVolume: false, inputType });
   player.play(resource);
   if (q.state.paused) {
     player.pause(true);
