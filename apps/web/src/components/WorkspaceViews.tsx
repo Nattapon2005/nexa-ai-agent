@@ -92,20 +92,47 @@ export default function WorkspaceViews(props: Props) {
       );
     }
     if (tab === "Servers") return <ServerCards guilds={guilds} onSelect={onSelectGuild} />;
-    if (tab === "Settings") return <Settings userName={userName} isAdmin={isAdmin} volume={volume} pending={!!pending} onCommand={onCommand} onVolumeChange={onVolumeChange} />;
+    if (tab === "Settings") {
+      return (
+        <Settings
+          userId={discordUserId}
+          userName={userName}
+          avatar={avatar}
+          guildId={guildId}
+          guildName={selected?.name ?? null}
+          isAdmin={isAdmin}
+          volume={volume}
+          pending={!!pending}
+          onCommand={onCommand}
+          onVolumeChange={onVolumeChange}
+        />
+      );
+    }
     if (tab === "History") return <History tracks={state?.previous ?? []} onCommand={onCommand} />;
 
     return (
-      <DiscordMusicView
-        state={state}
-        connected={connected}
-        query={query}
-        results={results}
-        loading={loading}
-        elapsed={elapsed}
-        queueOnly={tab === "Queue"}
-        onCommand={onCommand}
-      />
+      <>
+        <DiscordMusicView
+          state={state}
+          connected={connected}
+          query={query}
+          results={results}
+          loading={loading}
+          elapsed={elapsed}
+          queueOnly={tab === "Queue"}
+          onCommand={onCommand}
+        />
+        {tab === "Dashboard" && (
+          <SystemStatusPanel
+            userId={discordUserId}
+            userName={userName}
+            avatar={avatar}
+            guildId={guildId}
+            guildName={selected?.name ?? null}
+            activeTab={tab}
+          />
+        )}
+      </>
     );
   }
 
@@ -165,8 +192,12 @@ function ServerCards({ guilds, onSelect }: { guilds: Guild[]; onSelect: (id: str
   );
 }
 
-function Settings({ userName, isAdmin, volume, pending, onCommand, onVolumeChange }: {
+function Settings({ userId, userName, avatar, guildId, guildName, isAdmin, volume, pending, onCommand, onVolumeChange }: {
+  userId: string | null;
   userName: string;
+  avatar: string | null;
+  guildId: string;
+  guildName: string | null;
   isAdmin: boolean;
   volume: number;
   pending: boolean;
@@ -189,7 +220,14 @@ function Settings({ userName, isAdmin, volume, pending, onCommand, onVolumeChang
             onKeyUp={() => onCommand("volume", undefined, volume)} />
         </label>
       </section>
-      <SystemStatusPanel />
+      <SystemStatusPanel
+        userId={userId}
+        userName={userName}
+        avatar={avatar}
+        guildId={guildId}
+        guildName={guildName}
+        activeTab="Settings"
+      />
       <section id="appearance" className="profile-card">
         <span className="section-kicker">APPEARANCE</span>
         <h2>Made for the late-night queue.</h2>

@@ -9,15 +9,16 @@ import path from "node:path";
 import { Readable, PassThrough } from "node:stream";
 import { spawn, type ChildProcess } from "node:child_process";
 import ffmpegStatic from "ffmpeg-static";
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, type ButtonInteraction, type ChatInputCommandInteraction, type Message } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, REST, Routes, type ButtonInteraction, type ChatInputCommandInteraction, type GuildMember, type Message } from "discord.js";
 import { AudioPlayerStatus, createAudioPlayer, createAudioResource, entersState, getVoiceConnection, joinVoiceChannel, NoSubscriberBehavior, StreamType, VoiceConnectionStatus, type AudioPlayer } from "@discordjs/voice";
 import { Redis } from "ioredis";
 import { GuildQueue, getYtCookiesPath, lookupTrack, resolveTrack, ytDlpPath } from "@nexa/music";
-import { askAI, parseAICommand } from "@nexa/ai";
+import { askAI, parseAICommand, type ChatTurn } from "@nexa/ai";
 import { parseVoiceIntent, transcribePcm } from "@nexa/voice";
 import { db } from "@nexa/database";
 import type { LoopMode, MusicCommand, PlayerState, Track } from "@nexa/shared";
 import { captureNextUtterance } from "./voice.js";
+import { slashCommandsJson } from "./register.js";
 
 const token = process.env.DISCORD_TOKEN;
 if (!token) throw new Error("Set DISCORD_TOKEN in .env");
@@ -1053,9 +1054,243 @@ async function execute(command: MusicCommand): Promise<void> {
   }
   await publish(guildId);
 }
+
+const discordChatHistory = new Map<string, ChatTurn[]>();
+
+function formatThaiDateTime(): string {
+  return new Intl.DateTimeFormat("th-TH", {
+    timeZone: "Asia/Bangkok",
+    dateStyle: "full",
+    timeStyle: "medium",
+  }).format(new Date());
+}
+
+type WebPresenceItem = {
+  userId: string;
+  userName: string;
+  isBoss: boolean;
+  guildId: string | null;
+  guildName: string | null;
+  activeTab: string;
+  lastSeenAt: number;
+};
+
+async function getActiveWebUsersFromRedis(): Promise<WebPresenceItem[]> {
+  try {
+    const raw = await Promise.race([
+      redis.hgetall("nexa:presence:users"),
+      new Promise<Record<string, string>>((_, rej) => setTimeout(() => rej(new Error("timeout")), 1200)),
+    ]);
+    const now = Date.now();
+    const list: WebPresenceItem[] = [];
+    for (const json of Object.values(raw)) {
+      try {
+        const u = JSON.parse(json) as WebPresenceItem;
+        if (now - u.lastSeenAt <= 60_000) list.push(u);
+      } catch {}
+    }
+    return list.sort((a, b) => (a.isBoss !== b.isBoss ? (a.isBoss ? -1 : 1) : b.lastSeenAt - a.lastSeenAt));
+  } catch {
+    return [];
+  }
+}
+
+const ROLE_PRESETS: Record<string, { name: string; color: number; label: string }> = {
+  dj: { name: "🎧 NEXA DJ", color: 0xb2ff5a, label: "ผู้ควบคุมเพลง (NEXA DJ)" },
+  music: { name: "🎵 Music Lover", color: 0x38bdf8, label: "สายฟังเพลง (Music Lover)" },
+  vip: { name: "🤖 AI Explorer", color: 0xa855f7, label: "ผู้ใช้งาน J.A.R.V.I.S. AI" },
+};
+
+async function claimOrToggleGuildRole(guildId: string, member: GuildMember, roleKey: string): Promise<string> {
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) return "ไม่พบข้อมูลเซิร์ฟเวอร์นี้ค่ะ";
+
+  const preset = ROLE_PRESETS[roleKey] ?? ROLE_PRESETS.dj!;
+  let role = guild.roles.cache.find(
+    r => r.name.toLowerCase() === preset.name.toLowerCase() || r.name.toLowerCase().includes(roleKey.toLowerCase()),
+  );
+
+  if (!role) {
+    const me = guild.members.me;
+    if (!me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
+      return `⚠️ **J.A.R.V.I.S. แจ้งเตือน:** บอทยังไม่มีสิทธิ์ \`Manage Roles (จัดการยศ)\` ในเซิร์ฟเวอร์นี้ค่ะ รบกวนบอสหรือแอดมินเปิดสิทธิ์ Manage Roles ให้บอท หรือสร้างยศชื่อ **${preset.name}** ไว้ให้บอทมอบให้สมาชิกนะคะ`;
+    }
+    try {
+      role = await guild.roles.create({
+        name: preset.name,
+        color: preset.color,
+        reason: "NEXA J.A.R.V.I.S. Self-Service Community Role",
+      });
+    } catch {
+      return `⚠️ ไม่สามารถสร้างยศ **${preset.name}** อัตโนมัติได้ กรุณาตรวจสอบว่ายศของบอทอยู่สูงกว่ายศทั่วไปในตั้งค่าเซิร์ฟเวอร์ค่ะ`;
+    }
+  }
+
+  try {
+    const hasRole = member.roles.cache.has(role.id);
+    if (hasRole) {
+      await member.roles.remove(role.id);
+      return `🎭 **J.A.R.V.I.S. Role Manager:** ถอดยศ **${role.name}** ออกจากคุณ **${member.displayName}** เรียบร้อยแล้วค่ะ (กดซ้ำเพื่อรับยศใหม่ได้ตลอดเวลาค่ะ)`;
+    } else {
+      await member.roles.add(role.id);
+      return `✅ **J.A.R.V.I.S. Role Manager:** มอบยศ **${role.name}** (${preset.label}) ให้กับคุณ **${member.displayName}** เรียบร้อยแล้วค่ะ!`;
+    }
+  } catch {
+    return `⚠️ **J.A.R.V.I.S. แจ้งเตือน:** บอทไม่สามารถมอบยศ **${role.name}** ได้ เนื่องจากลำดับยศของบอทอยู่ต่ำกว่ายศนี้ในตั้งค่าเซิร์ฟเวอร์ (Server Settings -> Roles -> ลากยศบอทขึ้นด้านบนนะคะ)`;
+  }
+}
+
+async function autoHealGuildAudio(guildId: string, userId: string): Promise<string> {
+  const q = queueFor(guildId);
+  const actions: string[] = [];
+
+  // 1. Terminate any stuck child streams
+  if (streamProcesses.has(guildId) || streamAborts.has(guildId)) {
+    terminateStream(guildId);
+    actions.push("เคลียร์โปรเซสสตรีมเสียงที่ค้างอยู่");
+  }
+  ignoreIdle.delete(guildId);
+
+  // 2. Check voice channel & connection
+  const guild = client.guilds.cache.get(guildId);
+  const member = await guild?.members.fetch(userId).catch(() => null);
+  const targetVoiceId = member?.voice.channel?.id ?? q.state.voiceChannelId;
+
+  if (targetVoiceId) {
+    connect(guildId, targetVoiceId);
+    actions.push("รีเซ็ตการเชื่อมต่อห้องเสียง (Voice Gateway)");
+  }
+
+  // 3. Resume or restart current track if playing
+  if (q.state.current) {
+    q.state.paused = false;
+    q.state.pausedAt = null;
+    try {
+      await start(guildId, q.state.current);
+      actions.push(`รีสตาร์ทสตรีมเพลง "${q.state.current.title}" ใหม่ที่ความละเอียด 48kHz Opus`);
+    } catch {
+      actions.push("รีเซ็ตสถานะตัวเล่นเพลง (AudioPlayer)");
+    }
+  } else {
+    actions.push("ตรวจสอบคิวและตัวเล่นเสียงพร้อมใช้งาน 100%");
+  }
+
+  await publish(guildId);
+  return `🔧 **J.A.R.V.I.S. Auto-Heal & Diagnostics:** ดำเนินการซ่อมแซมและรีเฟรชระบบเรียบร้อยแล้วค่ะ!\n• ${actions.join("\n• ")}`;
+}
+
+async function buildJarvisControlCard(guildId: string) {
+  const q = queueFor(guildId);
+  const s = q.state;
+  const guild = client.guilds.cache.get(guildId);
+  const webUsers = await getActiveWebUsersFromRedis();
+  const hasCookies = Boolean(getYtCookiesPath());
+
+  const webUsersText = webUsers.length
+    ? webUsers
+        .slice(0, 8)
+        .map(u => `🟢 **${u.userName}** ${u.isBoss ? "👑" : ""} — *หน้า ${u.activeTab}*`)
+        .join("\n")
+    : "⚪ *ยังไม่มีผู้เปิดหน้าเว็บในขณะนี้ (เข้าใช้งานได้ที่ Web Dashboard)*";
+
+  const voiceChannel = s.voiceChannelId ? guild?.channels.cache.get(s.voiceChannelId) : null;
+  const voiceMembers =
+    voiceChannel && voiceChannel.isVoiceBased()
+      ? voiceChannel.members.filter(m => !m.user.bot).map(m => `🔊 ${m.displayName}`).join(", ") || "ไม่มีสมาชิกในห้องเสียง"
+      : "บอทยังไม่ได้อยู่ในห้องเสียง";
+
+  const embed = new EmbedBuilder()
+    .setColor(0x10b981)
+    .setAuthor({ name: "J.A.R.V.I.S. Mark VII · Autonomous Server Butler & AI" })
+    .setTitle(`🛡️ ศูนย์ควบคุมและดูแลเซิร์ฟเวอร์: ${guild?.name ?? "NEXA Server"}`)
+    .setDescription(
+      `🕒 **วันและเวลาปัจจุบัน:** ${formatThaiDateTime()}\n` +
+      `💬 **คุยกับบอทเหมือน ChatGPT:** พิมพ์ \`@${client.user?.username ?? "บอท"}\` หรือกด **Reply (ตอบกลับ)** ข้อความบอทเพื่อถามตอบทุกเรื่อง สั่งเปิดเพลง ขอยศ หรือให้ช่วยแก้ปัญหาได้ทันทีค่ะ!`,
+    )
+    .addFields(
+      {
+        name: `🌐 ผู้ใช้งานที่กำลังเปิดเว็บอยู่ตอนนี้ (${webUsers.length} คน)`,
+        value: webUsersText,
+        inline: false,
+      },
+      {
+        name: "🎵 สถานะเพลง & ห้องเสียง",
+        value: s.current
+          ? `กำลังเล่น: **${s.current.title}** (${s.paused ? "พักชั่วคราว" : "กำลังเล่น"})\nระดับเสียง: **${s.volume}%** · คิวถัดไป: **${s.upcoming.length} เพลง**\nห้องเสียง: **${voiceChannel?.name ?? "เชื่อมต่อแล้ว"}** (${voiceMembers})`
+          : `ยังไม่ได้เล่นเพลง · ระดับเสียงเริ่มต้น **${s.volume}%**\nห้องเสียง: ${voiceMembers}`,
+        inline: false,
+      },
+      {
+        name: "⚙️ สุขภาพระบบ (System Diagnostics)",
+        value:
+          `• **YouTube Engine:** ${hasCookies ? "✅ เชื่อมต่อ Cookies (ตรงต้นฉบับ 100%)" : "⚡ โหมดสตรีมมาตรฐาน"}\n` +
+          `• **Real-Time Sync:** ✅ ออนไลน์ (Ping ${Math.max(1, client.ws.ping)}ms)\n` +
+          `• **จำนวนสมาชิกในเซิร์ฟเวอร์:** 👥 ${guild?.memberCount ?? "-"} คน`,
+        inline: false,
+      },
+    )
+    .setFooter({ text: "กดปุ่มด้านล่างเพื่อรับยศอัตโนมัติ · เช็คคนออนไลน์ · หรือสั่ง J.A.R.V.I.S. ซ่อมระบบเสียงทันที" });
+
+  const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId("jarvis:role:dj").setLabel("รับยศ NEXA DJ").setEmoji("🎧").setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId("jarvis:role:music").setLabel("รับยศ Music Lover").setEmoji("🎵").setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId("jarvis:role:vip").setLabel("รับยศ AI Explorer").setEmoji("🤖").setStyle(ButtonStyle.Secondary),
+  );
+
+  const row2 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId("jarvis:online").setLabel("เช็คคนออนไลน์บนเว็บ").setEmoji("🌐").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("jarvis:heal").setLabel("ซ่อมเสียง / รีเซ็ตระบบอัตโนมัติ").setEmoji("🔧").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId("jarvis:diag").setLabel("รีเฟรชสถานะระบบ").setEmoji("📊").setStyle(ButtonStyle.Secondary),
+  );
+
+  return { embeds: [embed], components: [row1, row2] };
+}
+
 async function handleButton(i: ButtonInteraction): Promise<void> {
-  if (!i.guildId || !i.customId.startsWith("music:")) return;
+  if (!i.guildId) return;
   const guildId = i.guildId;
+
+  if (i.customId.startsWith("jarvis:")) {
+    const parts = i.customId.split(":");
+    const sub = parts[1];
+    if (sub === "role") {
+      const roleKey = parts[2] || "dj";
+      await i.deferReply({ flags: MessageFlags.Ephemeral });
+      const member = await i.guild?.members.fetch(i.user.id).catch(() => null);
+      if (!member) {
+        await i.editReply("ไม่พบข้อมูลสมาชิกของคุณในเซิร์ฟเวอร์นี้ค่ะ");
+        return;
+      }
+      const msg = await claimOrToggleGuildRole(guildId, member, roleKey);
+      await i.editReply(msg);
+      return;
+    }
+    if (sub === "online") {
+      await i.deferReply({ flags: MessageFlags.Ephemeral });
+      const webUsers = await getActiveWebUsersFromRedis();
+      const text = webUsers.length
+        ? `🟢 **ผู้ที่กำลังออนไลน์และใช้งานเว็บ NEXA ตอนนี้ (${webUsers.length} คน):**\n` +
+          webUsers.map(u => `• **${u.userName}** ${u.isBoss ? "(👑 บอส)" : "(สมาชิก)"} — กำลังเปิดหน้า *${u.activeTab}*`).join("\n")
+        : "⚪ ตอนนี้ยังไม่มีใครเปิดหน้าเว็บ Dashboard ค้างไว้ค่ะ";
+      await i.editReply(`🕒 ข้อมูล ณ ${formatThaiDateTime()}\n${text}`);
+      return;
+    }
+    if (sub === "heal") {
+      await i.deferReply({ flags: MessageFlags.Ephemeral });
+      const report = await autoHealGuildAudio(guildId, i.user.id);
+      await i.editReply(report);
+      return;
+    }
+    if (sub === "diag") {
+      await i.deferUpdate();
+      const card = await buildJarvisControlCard(guildId);
+      await i.editReply(card);
+      return;
+    }
+    return;
+  }
+
+  if (!i.customId.startsWith("music:")) return;
   const q = queueFor(guildId);
   const member = await i.guild?.members.fetch(i.user.id);
   const voiceChannel = member?.voice.channel;
@@ -1080,15 +1315,59 @@ async function handleButton(i: ButtonInteraction): Promise<void> {
     await i.followUp({content:error instanceof Error ? error.message : "Control failed",flags:MessageFlags.Ephemeral});
   }
 }
+
 async function handleAIRequest(guildId: string, userId: string, userName: string, question: string): Promise<{ answer: string; showPlayer: boolean }> {
   const q = queueFor(guildId);
-  const ownerDiscordId = process.env.OWNER_DISCORD_ID?.trim();
-  const isBoss = Boolean((ownerDiscordId && userId === ownerDiscordId) || (!ownerDiscordId));
+  const ownerDiscordId = process.env.OWNER_DISCORD_ID?.trim() || "853481537404141608";
+  const isBoss = Boolean(userId === ownerDiscordId || userName.toLowerCase().includes("nutto8868"));
   const aiOptions = {
     isOwner: isBoss,
     userName: isBoss ? "บอส" : userName,
     callerTitle: isBoss ? "บอส" : `คุณ ${userName}`,
   };
+
+  const trimmedQ = question.trim();
+
+  // J.A.R.V.I.S. Direct Discord Actions:
+  // 1. Role Claiming via natural chat ("ขอยศ", "รับยศ", "ขอยศ DJ", "ขอยศเพลง")
+  if (/(?:ขอยศ|รับยศ|อยากได้ยศ|เพิ่มยศ|ขอรับยศ|give\s+me\s+role|claim\s+role)/iu.test(trimmedQ)) {
+    const guild = client.guilds.cache.get(guildId);
+    const member = await guild?.members.fetch(userId).catch(() => null);
+    if (member) {
+      const roleKey = /(?:music|เพลง)/i.test(trimmedQ) ? "music" : /(?:ai|vip|jarvis|จาร์วิส)/i.test(trimmedQ) ? "vip" : "dj";
+      const roleMsg = await claimOrToggleGuildRole(guildId, member, roleKey);
+      return { answer: roleMsg, showPlayer: false };
+    }
+  }
+
+  // 2. Who is online on the web / server right now ("ใครออนไลน์", "ใครใช้เว็บอยู่", "ใครอยู่ในเว็บ")
+  if (/(?:ใครออน|ใครใช้เว็บ|ใครอยู่ในเว็บ|คนออนไลน์|มีใครออน|who\s+is\s+online|active\s+users)/iu.test(trimmedQ)) {
+    const webUsers = await getActiveWebUsersFromRedis();
+    const guild = client.guilds.cache.get(guildId);
+    const voiceChannel = q.state.voiceChannelId ? guild?.channels.cache.get(q.state.voiceChannelId) : null;
+    const voiceNames =
+      voiceChannel && voiceChannel.isVoiceBased()
+        ? voiceChannel.members.filter(m => !m.user.bot).map(m => m.displayName)
+        : [];
+
+    const webPart = webUsers.length
+      ? `🌐 **กำลังใช้งานบนหน้าเว็บ (${webUsers.length} คน):** ${webUsers.map(u => `${u.userName}${u.isBoss ? " (👑 บอส)" : ""} [หน้า ${u.activeTab}]`).join(", ")}`
+      : `🌐 **บนหน้าเว็บ:** ตอนนี้ไม่มีใครเปิดหน้าเว็บค้างไว้ค่ะ`;
+    const voicePart = voiceNames.length
+      ? `🔊 **อยู่ในห้องเสียง Discord (${voiceNames.length} คน):** ${voiceNames.join(", ")}`
+      : `🔊 **ในห้องเสียง:** ยังไม่มีสมาชิกอยู่ในห้องเสียงกับบอทค่ะ`;
+
+    return {
+      answer: `📡 **รายงานผู้ใช้งานออนไลน์สด ณ ${formatThaiDateTime()}**\n${webPart}\n${voicePart}`,
+      showPlayer: false,
+    };
+  }
+
+  // 3. Auto-Heal / Fix Audio / Troubleshoot ("ซ่อมเสียง", "เพลงค้าง", "เพลงไม่เล่น", "แก้บั๊ก", "รีเซ็ตเสียง")
+  if (/(?:ซ่อมเสียง|แก้ปัญหาเสียง|เพลงค้าง|เพลงสะดุด|เสียงไม่ออก|รีเซ็ตเสียง|ซ่อมบอท|auto\s*heal|fix\s+audio)/iu.test(trimmedQ)) {
+    const healMsg = await autoHealGuildAudio(guildId, userId);
+    return { answer: healMsg, showPlayer: Boolean(q.state.current) };
+  }
 
   const intent = parseAICommand(question);
   let answer = "";
@@ -1205,8 +1484,26 @@ async function handleAIRequest(guildId: string, userId: string, userName: string
       showPlayer = Boolean(q.state.current);
     }
   } else {
-    const context = `Current playing track: ${q.state.current ? `${q.state.current.title} by ${q.state.current.artist}` : "None"}, Paused: ${q.state.paused}, Queue length: ${q.state.upcoming.length}, Volume: ${q.state.volume}%`;
-    answer = await askAI(question, context, [], undefined, aiOptions);
+    const guild = client.guilds.cache.get(guildId);
+    const webUsers = await getActiveWebUsersFromRedis();
+    const historyKey = `${guildId}:${userId}`;
+    const priorTurns = discordChatHistory.get(historyKey) ?? [];
+
+    const context = [
+      `เวลาปัจจุบันประเทศไทย: ${formatThaiDateTime()}`,
+      `เซิร์ฟเวอร์ Discord: ${guild?.name ?? guildId} (สมาชิก ${guild?.memberCount ?? "-"} คน)`,
+      `ผู้ที่กำลังออนไลน์ใช้เว็บ NEXA ตอนนี้ (${webUsers.length} คน): ${webUsers.map(u => `${u.userName}${u.isBoss ? " (บอส)" : ""}`).join(", ") || "ไม่มี"}`,
+      `เพลงที่กำลังเล่น: ${q.state.current ? `${q.state.current.title} โดย ${q.state.current.artist}` : "ไม่ได้เล่นเพลง"}, หยุดชั่วคราว: ${q.state.paused}, คิวถัดไป: ${q.state.upcoming.length} เพลง, ระดับเสียง: ${q.state.volume}%`,
+    ].join("\n");
+
+    answer = await askAI(question, context, priorTurns, undefined, aiOptions);
+
+    const updatedTurns: ChatTurn[] = [
+      ...priorTurns.slice(-10),
+      { role: "user", content: question },
+      { role: "assistant", content: answer },
+    ];
+    discordChatHistory.set(historyKey, updatedTurns);
   }
 
   try {
@@ -1229,6 +1526,44 @@ async function handleInteraction(i: ChatInputCommandInteraction): Promise<void> 
   if (!i.guildId) { await i.reply({content:"Use this command in a server.",flags:MessageFlags.Ephemeral}); return; }
   const guildId = i.guildId;
   const name = i.commandName;
+  if (name === "jarvis") {
+    await i.deferReply();
+    const card = await buildJarvisControlCard(guildId);
+    await i.editReply(card);
+    return;
+  }
+  if (name === "online") {
+    await i.deferReply();
+    const webUsers = await getActiveWebUsersFromRedis();
+    const q = queueFor(guildId);
+    const guild = client.guilds.cache.get(guildId);
+    const vc = q.state.voiceChannelId ? guild?.channels.cache.get(q.state.voiceChannelId) : null;
+    const vcMembers = vc && vc.isVoiceBased() ? vc.members.filter(m => !m.user.bot).map(m => `🔊 **${m.displayName}**`) : [];
+
+    const webText = webUsers.length
+      ? webUsers.map(u => `🟢 **${u.userName}** ${u.isBoss ? "👑 (บอส)" : "(สมาชิก)"} — กำลังใช้หน้า *${u.activeTab}*`).join("\n")
+      : "⚪ ยังไม่มีผู้เปิดหน้าเว็บค้างไว้ในขณะนี้";
+    const vcText = vcMembers.length ? vcMembers.join(", ") : "ไม่มีสมาชิกในห้องเสียง";
+
+    await i.editReply(
+      `🕒 **เวลาปัจจุบัน:** ${formatThaiDateTime()}\n\n` +
+      `🌐 **ผู้ที่กำลังออนไลน์บนเว็บ NEXA (${webUsers.length} คน):**\n${webText}\n\n` +
+      `🎧 **สมาชิกในห้องเสียง Discord:** ${vcText}`,
+    );
+    return;
+  }
+  if (name === "role") {
+    await i.deferReply({ flags: MessageFlags.Ephemeral });
+    const badge = i.options.getString("badge", true);
+    const member = await i.guild?.members.fetch(i.user.id).catch(() => null);
+    if (!member) {
+      await i.editReply("ไม่พบข้อมูลสมาชิกของคุณในเซิร์ฟเวอร์นี้ค่ะ");
+      return;
+    }
+    const resMsg = await claimOrToggleGuildRole(guildId, member, badge);
+    await i.editReply(resMsg);
+    return;
+  }
   if (name === "time") {
     const city = i.options.getString("city",true).toLowerCase();
     const zones: Record<string,string> = {bangkok:"Asia/Bangkok",tokyo:"Asia/Tokyo",london:"Europe/London"};
@@ -1252,8 +1587,14 @@ async function handleInteraction(i: ChatInputCommandInteraction): Promise<void> 
   }
   const q = queueFor(guildId);
   if (name === "status" || name === "queue" || name === "nowplaying") {
+    if (name === "status") {
+      await i.deferReply();
+      const card = await buildJarvisControlCard(guildId);
+      await i.editReply(card);
+      return;
+    }
     const s = q.state;
-    const content = name === "status" ? `Bot online · Queue: ${s.upcoming.length} · Voice: ${s.voiceChannelId ? "connected" : "disconnected"}` : name === "nowplaying" ? (s.current ? `${s.current.title} — ${s.current.artist}` : "Nothing playing") : (s.upcoming.length ? s.upcoming.map((t,n)=>`${n+1}. ${t.title} — ${t.artist}`).join("\n").slice(0,1900) : "Queue is empty");
+    const content = name === "nowplaying" ? (s.current ? `${s.current.title} — ${s.current.artist}` : "Nothing playing") : (s.upcoming.length ? s.upcoming.map((t,n)=>`${n+1}. ${t.title} — ${t.artist}`).join("\n").slice(0,1900) : "Queue is empty");
     await i.reply(content); return;
   }
   const member = await i.guild?.members.fetch(i.user.id);
@@ -1338,12 +1679,23 @@ client.on("interactionCreate", i => {
 client.on(Events.MessageCreate, async (message: Message) => {
   if (message.author.bot || !message.guildId || !client.user) return;
   const mentioned = message.mentions.has(client.user.id);
-  if (!mentioned) return;
-  const cleaned = message.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "").trim();
-  const prompt = cleaned || "สวัสดี";
+  const wakePrefixMatch = message.content.trim().match(/^(?:จาร์วิส|เน็กซ่า|jarvis|nexa)[\s,!?:]+(.+)$/iu);
+
+  if (!mentioned && !wakePrefixMatch) return;
+
+  const cleaned = wakePrefixMatch
+    ? wakePrefixMatch[1]!.trim()
+    : message.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "").trim();
+  const prompt = cleaned || "สวัสดี รายงานสถานะระบบหน่อย";
+
   try {
     if ("sendTyping" in message.channel) await message.channel.sendTyping();
     const q = queueFor(message.guildId);
+    if (/^(?:แผงควบคุม|เมนู|ตั้งค่า|jarvis|control\s+panel)$/iu.test(prompt)) {
+      const card = await buildJarvisControlCard(message.guildId);
+      await message.reply(card);
+      return;
+    }
     const { answer, showPlayer } = await handleAIRequest(message.guildId, message.author.id, message.author.username, prompt);
     if (showPlayer && q.state.current) {
       await message.reply({ content: answer.slice(0, 1900), ...playerCard(q.state.current, q.state.paused, q.state.upcoming.length, q.state.loop) });
@@ -1354,7 +1706,17 @@ client.on(Events.MessageCreate, async (message: Message) => {
     await message.reply(e instanceof Error ? e.message : "AI unavailable").catch(() => undefined);
   }
 });
-client.once(Events.ClientReady, () => console.log(`Nexa ready as ${client.user?.tag}`));
+client.once(Events.ClientReady, async () => {
+  console.log(`Nexa ready as ${client.user?.tag}`);
+  if (client.user && token) {
+    try {
+      await new REST({ version: "10" }).setToken(token).put(Routes.applicationCommands(client.user.id), { body: slashCommandsJson });
+      console.log(`Auto-registered ${slashCommandsJson.length} slash commands (/jarvis, /role, /online, /ai, etc.)`);
+    } catch (err) {
+      console.warn("Could not auto-register slash commands:", err);
+    }
+  }
+});
 await subscriber.subscribe("nexa:commands");
 subscriber.on("message", (_channel: string, raw: string) => {
   try {

@@ -219,6 +219,37 @@ export default function Dashboard({
   }, [state?.current?.id, state?.paused]);
 
   useEffect(() => {
+    const selectedGuildName = guilds.find(g => g.id === guildId)?.name ?? null;
+    const sendBeat = () => {
+      let sessionGuestId = discordUserId;
+      if (!sessionGuestId && typeof window !== "undefined") {
+        try {
+          sessionGuestId = sessionStorage.getItem("nexa.guest.id");
+          if (!sessionGuestId) {
+            sessionGuestId = `guest-${Math.random().toString(36).slice(2, 8)}`;
+            sessionStorage.setItem("nexa.guest.id", sessionGuestId);
+          }
+        } catch {}
+      }
+      void fetch("/api/presence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userId: sessionGuestId || userName || "guest",
+          userName: userName || "Guest",
+          avatar,
+          guildId: guildId || null,
+          guildName: selectedGuildName,
+          activeTab: tab,
+        }),
+      }).catch(() => undefined);
+    };
+    sendBeat();
+    const timer = setInterval(sendBeat, 15_000);
+    return () => clearInterval(timer);
+  }, [discordUserId, userName, avatar, guildId, guilds, tab]);
+
+  useEffect(() => {
     if (!signedIn) return;
     const controller = new AbortController();
     setGuildsLoading(true);
