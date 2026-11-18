@@ -84,7 +84,58 @@ export async function youtubeTrack(id: string): Promise<Track | null> {
   if (cached && cached.durationMs > 0) return { ...cached };
   const url = `https://www.youtube.com/watch?v=${id}`;
 
-  // Fast oEmbed metadata lookup (< 200ms) + duration lookup
+  // 1. Direct YouTube InnerTube Player API (VISIONOS) — returns exact title, author, and lengthSeconds in ~250ms
+  try {
+    const ytRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        videoId: id,
+        context: {
+          client: {
+            clientName: "VISIONOS",
+            clientVersion: "0.1",
+            deviceMake: "Apple",
+            deviceModel: "RealityDevice14,1",
+            osName: "visionOS",
+            osVersion: "1.0.21N307",
+            hl: "th",
+            gl: "TH",
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(3500),
+    });
+    if (ytRes.ok) {
+      const ytData = (await ytRes.json()) as {
+        videoDetails?: {
+          videoId?: string;
+          title?: string;
+          author?: string;
+          lengthSeconds?: string;
+          isLiveContent?: boolean;
+        };
+      };
+      const vd = ytData.videoDetails;
+      if (vd?.videoId === id && vd.title && !vd.isLiveContent) {
+        const lenSec = Number(vd.lengthSeconds ?? 0);
+        return cacheTrack({
+          id,
+          title: vd.title,
+          artist: vd.author ?? "YouTube",
+          artwork: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+          durationMs: lenSec > 0 ? lenSec * 1000 : await lookupDurationByTitle(vd.title),
+          streamUrl: url,
+          requestedBy: "",
+          source: "youtube",
+        });
+      }
+    }
+  } catch {
+    // Fallback to oEmbed below
+  }
+
+  // 2. Fast oEmbed metadata lookup (< 200ms) + duration lookup
   try {
     const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, {
       signal: AbortSignal.timeout(3000),

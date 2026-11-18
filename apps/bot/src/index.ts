@@ -535,12 +535,151 @@ async function fetchSoundCloudFullStream(
   }
 }
 
+let cachedYtVisitorData = "";
+let cachedYtVisitorExpires = 0;
+
+async function fetchDirectYouTubePlayerStream(
+  videoId: string,
+  volumePercent: number,
+  signal: AbortSignal,
+): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
+  if (!/^[\w-]{11}$/.test(videoId)) return null;
+  try {
+    let visitorData = cachedYtVisitorData && Date.now() < cachedYtVisitorExpires ? cachedYtVisitorData : "";
+    if (!visitorData) {
+      const embedHtml = await fetch(`https://www.youtube.com/embed/${videoId}`, {
+        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15" },
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
+      }).then(r => r.text());
+      visitorData = embedHtml.match(/"VISITOR_DATA":"([^"]+)"/)?.[1] ?? "";
+      if (visitorData) {
+        cachedYtVisitorData = visitorData;
+        cachedYtVisitorExpires = Date.now() + 1800_000;
+      }
+    }
+
+    const playerRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
+      },
+      body: JSON.stringify({
+        videoId,
+        context: {
+          client: {
+            clientName: "VISIONOS",
+            clientVersion: "0.1",
+            deviceMake: "Apple",
+            deviceModel: "RealityDevice14,1",
+            osName: "visionOS",
+            osVersion: "1.0.21N307",
+            ...(visitorData ? { visitorData } : {}),
+            hl: "th",
+            gl: "TH",
+          },
+        },
+        contentCheckOk: true,
+        racyCheckOk: true,
+      }),
+      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500),
+    });
+    if (!playerRes.ok) return null;
+
+    const data = (await playerRes.json()) as {
+      playabilityStatus?: { status?: string };
+      videoDetails?: { lengthSeconds?: string; title?: string };
+      streamingData?: {
+        adaptiveFormats?: Array<{
+          itag?: number;
+          mimeType?: string;
+          url?: string;
+          contentLength?: string;
+        }>;
+      };
+    };
+
+    if (data.playabilityStatus?.status !== "OK") return null;
+    const audioFormats = (data.streamingData?.adaptiveFormats ?? []).filter(f => f.mimeType?.startsWith("audio/") && f.url);
+    const chosen =
+      audioFormats.find(f => f.mimeType?.includes("webm") && f.mimeType?.includes("opus")) ??
+      audioFormats[0];
+    if (!chosen?.url) return null;
+
+    const totalLen = Number(chosen.contentLength ?? 0);
+    const durationMs = Number(data.videoDetails?.lengthSeconds ?? 0) * 1000 || undefined;
+    const isWebmOpus = Boolean(chosen.mimeType?.includes("webm") && chosen.mimeType?.includes("opus"));
+
+    // Verify first chunk (0..131071) is reachable before committing
+    const firstEnd = totalLen > 0 ? Math.min(131071, totalLen - 1) : 131071;
+    const firstRes = await fetch(chosen.url, {
+      headers: { Range: `bytes=0-${firstEnd}` },
+      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+    });
+    if (!firstRes.ok && firstRes.status !== 206) return null;
+    const firstChunk = Buffer.from(await firstRes.arrayBuffer());
+    if (!firstChunk.length) return null;
+
+    if (isWebmOpus) {
+      const pass = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
+      pass.write(firstChunk);
+
+      void (async () => {
+        try {
+          let offset = firstChunk.length;
+          const chunkSize = 512 * 1024;
+          while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
+            const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
+            const r = await fetch(chosen.url!, {
+              headers: { Range: `bytes=${offset}-${end}` },
+              signal,
+            });
+            if (!r.ok && r.status !== 206) break;
+            const buf = Buffer.from(await r.arrayBuffer());
+            if (!buf.length) break;
+            offset += buf.length;
+            if (!pass.write(buf)) {
+              await new Promise<void>(res => pass.once("drain", res));
+            }
+            if (totalLen === 0 && buf.length < chunkSize) break;
+          }
+        } catch {
+          // stream aborted or completed
+        } finally {
+          pass.end();
+        }
+      })();
+
+      console.log(`[bot] Playing 100% exact YouTube InnerTube (VISIONOS) WebmOpus stream for ${videoId}`);
+      return { stream: pass, inputType: StreamType.WebmOpus, durationMs };
+    }
+
+    // Non-webm audio (e.g. m4a): download full buffer and transcode via C libopus
+    const fullRes = await fetch(chosen.url, { signal });
+    if (!fullRes.ok) return null;
+    const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+    console.log(`[bot] Playing 100% exact YouTube InnerTube (VISIONOS) M4A->OggOpus stream for ${videoId}`);
+    const oggStream = await transcodeBufferToOggOpus(fullBuf, volumePercent);
+    return { stream: oggStream, inputType: StreamType.OggOpus, durationMs };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchFallbackYouTubeStream(
   track: Track,
   guildId: string,
   volumePercent: number,
   signal: AbortSignal,
 ): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
+  // 0. Direct YouTube Video-ID Audio Extraction via YouTube InnerTube (VISIONOS + VISITOR_DATA)
+  if (track.source === "youtube" && /^[\w-]{11}$/.test(track.id)) {
+    const directYt = await fetchDirectYouTubePlayerStream(track.id, volumePercent, signal);
+    if (directYt) {
+      return directYt;
+    }
+  }
+
   const rawQuery = track.source === "itunes-preview" && track.artist ? `${track.artist} ${track.title}` : track.title;
   const cleanTitle =
     rawQuery
