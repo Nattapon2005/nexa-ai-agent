@@ -215,7 +215,119 @@ const scTrackCache = new Map<
   { title: string; duration: number; tcUrl: string; protocol: string; expiresAt: number }
 >();
 
+type ScCandidate = {
+  title: string;
+  duration: number;
+  policy?: string;
+  user?: { username?: string };
+  media?: {
+    transcodings?: Array<{
+      url: string;
+      preset?: string;
+      snipped?: boolean;
+      format?: { protocol?: string; mime_type?: string };
+    }>;
+  };
+};
+
+function scoreSoundCloudCandidate(
+  candidate: ScCandidate,
+  targetTitle: string,
+  targetArtist: string,
+  targetDurationMs: number,
+): number {
+  const fullTarget = `${targetTitle} ${targetArtist}`.toLowerCase();
+  const candTitle = candidate.title.toLowerCase();
+  const candUser = (candidate.user?.username ?? "").toLowerCase();
+
+  // Detect English & Thai DJ / Dance / 3Cha / SaiYor / Remix / Cover / Speed-up edits
+  const remixPattern =
+    /\b(remix|mix|bootleg|edit|mashup|flip|vip|slowed|reverb|sped\s*up|nightcore|cover|karaoke|instrumental|acoustic|frenchcore|hardstyle|rave|edm|club|dj|limited|1[2-7]\d\s*(bpm)?|bpm)\b|ดีเจ|แดนซ์|สายย่อ|3\s*ช่า|สามช่า|รถแห่|โจ๊ะ|ตื๊ด|เบสหนัก|กระบะ|โคฟเวอร์|คาราโอเกะ/i;
+
+  let penalty = 0;
+  if (!remixPattern.test(fullTarget)) {
+    if (remixPattern.test(candTitle)) penalty += 140;
+    if (remixPattern.test(candUser)) penalty += 70;
+    // Penalize bracketed DJ/remix credits like "[ C N X x ... ]" when not Official/Audio/MV
+    const brackets = candTitle.match(/\[(.*?)\]|\((.*?)\)/g) ?? [];
+    for (const b of brackets) {
+      const inner = b.slice(1, -1).trim();
+      if (
+        inner &&
+        !/official|audio|video|mv|m\/v|lyric|visual|original|remaster|ost|session|live/i.test(inner) &&
+        !fullTarget.includes(inner)
+      ) {
+        penalty += 50;
+      }
+    }
+  }
+
+  // Penalize alien words that do not belong to the original song title or artist
+  const safeIgnore = new Set([
+    "official",
+    "visual",
+    "audio",
+    "music",
+    "video",
+    "mv",
+    "lyrics",
+    "lyric",
+    "ft",
+    "feat",
+    "by",
+    "the",
+    "and",
+    "x",
+    "prod",
+    "ost",
+  ]);
+  const targetTokens = new Set(
+    fullTarget
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .split(/\s+/)
+      .filter(Boolean),
+  );
+  const candTokens = candTitle
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+
+  let extraWords = 0;
+  for (const tok of candTokens) {
+    if (safeIgnore.has(tok)) continue;
+    if (!targetTokens.has(tok) && ![...targetTokens].some(t => t.includes(tok) || tok.includes(t))) {
+      extraWords++;
+    }
+  }
+  penalty += extraWords * 14;
+
+  // Reward candidates whose duration closely matches the official track duration
+  if (targetDurationMs >= 60_000) {
+    const diffSec = Math.abs(candidate.duration - targetDurationMs) / 1000;
+    penalty += diffSec * 1.5;
+  }
+
+  return penalty;
+}
+
+async function searchSoundCloudCandidates(query: string, clientId: string, signal: AbortSignal): Promise<ScCandidate[]> {
+  const searchRes = await fetch(
+    `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=10&client_id=${clientId}`,
+    { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500) },
+  );
+  if (!searchRes.ok) return [];
+  const data = (await searchRes.json()) as { collection?: ScCandidate[] };
+  return (data.collection ?? []).filter(
+    t =>
+      t.policy !== "SNIP" &&
+      t.duration >= 60_000 &&
+      t.duration <= 600_000 &&
+      t.media?.transcodings?.some(tr => !tr.snipped && (tr.format?.protocol === "progressive" || tr.format?.protocol === "hls")),
+  );
+}
+
 async function fetchSoundCloudFullStream(
+  track: Track,
   cleanTitle: string,
   guildId: string,
   volumePercent: number,
@@ -223,59 +335,54 @@ async function fetchSoundCloudFullStream(
 ): Promise<{ stream: Readable; inputType: StreamType; durationMs: number } | null> {
   try {
     let clientId = await getSoundCloudClientId(signal);
-    const cacheKey = cleanTitle.toLowerCase();
+    const cacheKey = `${track.id}:${cleanTitle.toLowerCase()}`;
     let cachedMeta = scTrackCache.get(cacheKey);
     if (cachedMeta && cachedMeta.expiresAt <= Date.now()) {
       cachedMeta = undefined;
     }
 
     if (!cachedMeta) {
-      let searchRes = await fetch(
-        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanTitle)}&limit=10&client_id=${clientId}`,
-        { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500) },
-      );
-      if (searchRes.status === 401 || searchRes.status === 403) {
+      let candidates = await searchSoundCloudCandidates(cleanTitle, clientId, signal);
+      if (!candidates.length) {
         clientId = await getSoundCloudClientId(signal, true);
-        searchRes = await fetch(
-          `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanTitle)}&limit=10&client_id=${clientId}`,
-          { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500) },
-        );
+        candidates = await searchSoundCloudCandidates(cleanTitle, clientId, signal);
       }
-      if (!searchRes.ok) return null;
 
-      const data = (await searchRes.json()) as {
-        collection?: Array<{
-          title: string;
-          duration: number;
-          policy?: string;
-          media?: {
-            transcodings?: Array<{
-              url: string;
-              preset?: string;
-              snipped?: boolean;
-              format?: { protocol?: string; mime_type?: string };
-            }>;
-          };
-        }>;
-      };
+      // If the title has "Artist - SongName", also search just the song name if best match is noisy
+      const hyphenParts = track.title
+        .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+        .split(/[-–—]/)
+        .map(s => s.trim())
+        .filter(s => s.length >= 2);
+      const songOnlyQuery = hyphenParts.length >= 2 ? hyphenParts[hyphenParts.length - 1]! : "";
 
-      const wantsRemix = /\b(remix|slowed|reverb|cover|nightcore|live)\b/i.test(cleanTitle);
-      const candidates = (data.collection ?? []).filter(
-        t =>
-          t.policy !== "SNIP" &&
-          t.duration >= 60_000 &&
-          t.duration <= 600_000 &&
-          t.media?.transcodings?.some(tr => !tr.snipped && (tr.format?.protocol === "progressive" || tr.format?.protocol === "hls")),
-      );
+      if (songOnlyQuery && songOnlyQuery.toLowerCase() !== cleanTitle.toLowerCase()) {
+        const bestInitialPenalty = candidates.length
+          ? Math.min(...candidates.map(c => scoreSoundCloudCandidate(c, track.title, track.artist, track.durationMs)))
+          : Infinity;
+        if (bestInitialPenalty > 35) {
+          const extraCandidates = await searchSoundCloudCandidates(songOnlyQuery, clientId, signal);
+          candidates.push(...extraCandidates);
+        }
+      }
+
       if (!candidates.length) return null;
 
-      candidates.sort((a, b) => {
-        const aPenalty = !wantsRemix && /\b(remix|slowed|reverb|cover|nightcore|frenchcore|rave)\b/i.test(a.title) ? 1 : 0;
-        const bPenalty = !wantsRemix && /\b(remix|slowed|reverb|cover|nightcore|frenchcore|rave)\b/i.test(b.title) ? 1 : 0;
-        return aPenalty - bPenalty;
-      });
+      const scored = candidates
+        .map(c => ({
+          candidate: c,
+          penalty: scoreSoundCloudCandidate(c, track.title, track.artist, track.durationMs),
+        }))
+        .sort((a, b) => a.penalty - b.penalty);
 
-      const chosen = candidates[0]!;
+      const best = scored[0]!;
+      // Reject if the best candidate is still a DJ dance remix or unrelated cover (penalty >= 100)
+      if (best.penalty >= 100) {
+        console.warn(`[bot] Rejecting SoundCloud remix/mismatch "${best.candidate.title}" (penalty=${Math.round(best.penalty)})`);
+        return null;
+      }
+
+      const chosen = best.candidate;
       const transcodings = chosen.media!.transcodings!.filter(x => !x.snipped);
       const tc =
         transcodings.find(x => x.format?.protocol === "progressive") ??
@@ -445,7 +552,7 @@ async function fetchFallbackYouTubeStream(
       .trim() || track.title;
 
   // 1. Primary Full-Song Streamer (plays 100% full song from 0:00 to end, never a 30s chorus clip!)
-  const fullStream = await fetchSoundCloudFullStream(cleanTitle, guildId, volumePercent, signal);
+  const fullStream = await fetchSoundCloudFullStream(track, cleanTitle, guildId, volumePercent, signal);
   if (fullStream) {
     return fullStream;
   }
