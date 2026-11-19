@@ -35,7 +35,8 @@ function applyOptimisticState(
           if (base.previous.length > 30) base.previous.length = 30;
         }
         base.current = track;
-        base.startedAt = ts;
+        // Wait for Discord AudioPlayerStatus.Playing before ticking the timer so web & Discord audio stay 100% synced!
+        base.startedAt = null;
         base.paused = false;
         base.pausedAt = null;
       }
@@ -94,7 +95,7 @@ function applyOptimisticState(
         if (base.loop === "queue") base.upcoming.push(base.current);
       }
       base.current = base.upcoming.shift() ?? null;
-      base.startedAt = base.current ? ts : null;
+      base.startedAt = null;
       base.paused = false;
       base.pausedAt = null;
       return base;
@@ -104,7 +105,7 @@ function applyOptimisticState(
       if (prior) {
         if (base.current) base.upcoming.unshift(base.current);
         base.current = prior;
-        base.startedAt = ts;
+        base.startedAt = null;
         base.paused = false;
         base.pausedAt = null;
       }

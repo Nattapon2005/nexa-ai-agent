@@ -75,7 +75,7 @@ export default function NowPlayingHero({ lyricsSlot }: NowPlayingHeroProps) {
 
             <div className="nph-meta">
               <span className="nph-kicker">
-                {state?.paused ? "PAUSED" : "NOW PLAYING"}
+                {state?.paused ? "PAUSED" : state?.startedAt == null ? "LOADING AUDIO..." : "NOW PLAYING"}
               </span>
               <h2 className="nph-title" title={current.title}>
                 {current.title}

@@ -32,6 +32,8 @@ const ignoreIdle = new Map<string, number>();
 const streamProcesses = new Map<string, ChildProcess>();
 const streamAborts = new Map<string, AbortController>();
 const playbackSeq = new Map<string, number>();
+const activeResources = new Map<string, ReturnType<typeof createAudioResource>>();
+const syncTimers = new Map<string, ReturnType<typeof setInterval>>();
 
 const queueFor = (id: string) => { let q = queues.get(id); if (!q) { q = new GuildQueue(id); queues.set(id, q); } return q; };
 const nextSeq = (guildId: string) => { const next = (playbackSeq.get(guildId) ?? 0) + 1; playbackSeq.set(guildId, next); return next; };
@@ -751,22 +753,35 @@ async function fetchDirectYouTubePlayerStream(
         matchedClientName = profile.name;
 
         if (isWebmOpus) {
-          const pass = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
+          const pass = new PassThrough({ highWaterMark: 8 * 1024 * 1024 });
           pass.write(firstChunk);
 
           void (async () => {
             try {
               let offset = firstChunk.length;
-              const chunkSize = 512 * 1024;
+              const chunkSize = 1024 * 1024; // 1MB chunks for smoother streaming with fewer round-trips
               while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
                 const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
-                const r = await fetch(chosenUrl, {
-                  headers: { Range: `bytes=${offset}-${end}` },
-                  signal,
-                });
-                if (!r.ok && r.status !== 206) break;
-                const buf = Buffer.from(await r.arrayBuffer());
-                if (!buf.length) break;
+                let buf: Buffer | null = null;
+                for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+                  try {
+                    const chunkSignal = AbortSignal.any
+                      ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+                      : AbortSignal.timeout(10_000);
+                    const r = await fetch(chosenUrl, {
+                      headers: { Range: `bytes=${offset}-${end}` },
+                      signal: chunkSignal,
+                    });
+                    if (r.ok || r.status === 206) {
+                      buf = Buffer.from(await r.arrayBuffer());
+                      break;
+                    }
+                  } catch {
+                    if (signal.aborted) break;
+                    await new Promise(res => setTimeout(res, 250 * (attempt + 1)));
+                  }
+                }
+                if (!buf || !buf.length) break;
                 offset += buf.length;
                 if (!pass.write(buf)) {
                   await new Promise<void>(res => pass.once("drain", res));
@@ -911,63 +926,88 @@ async function start(guildId: string, track: Track): Promise<void> {
   let input!: Readable;
   let inputType = StreamType.Arbitrary;
   if (track.source === "youtube") {
-    const cookiesPath = getYtCookiesPath();
-    let ytDlpOk = false;
+    let resolvedDirect = false;
 
-    // Only attempt direct yt-dlp YouTube stream on local PC or when YT_COOKIES is provided on Cloud
-    if (process.platform !== "linux" || cookiesPath) {
-      const ytdlpArgs = [
-        "--no-playlist",
-        "--no-warnings",
-        "--no-check-certificates",
-        "--no-cache-dir",
-        "--no-part",
-        "--force-ipv4",
-        "--js-runtimes", "node",
-        "--extractor-args", cookiesPath ? "youtube:player_client=web,mweb,tv" : "youtube:player_client=android_vr,tv,ios",
-        "--buffer-size", "16K",
-        "-f", "bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio",
-        "-o", "-",
-      ];
-      if (cookiesPath) {
-        ytdlpArgs.push("--cookies", cookiesPath);
-      }
-      ytdlpArgs.push(track.streamUrl);
-      const child = spawn(ytDlpPath(), ytdlpArgs, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-      let streamError = "";
-      child.on("error", error => console.error("YouTube stream failed", error));
-      child.stderr.on("data", chunk => { streamError += String(chunk); if (streamError.length > 4000) streamError = streamError.slice(-4000); });
-      streamProcesses.set(guildId, child);
-
-      const waitTimeout = cookiesPath ? 10000 : 5000;
-      ytDlpOk = await new Promise<boolean>(resolve => {
-        let settled = false;
-        const done = (ok: boolean) => { if (!settled) { settled = true; resolve(ok); } };
-        const timer = setTimeout(() => done(false), waitTimeout);
-        child.stdout.once("data", (firstChunk: Buffer) => {
-          clearTimeout(timer);
-          const pass = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
-          pass.write(firstChunk);
-          child.stdout.pipe(pass);
-          input = pass;
-          inputType = StreamType.WebmOpus;
-          done(true);
-        });
-        child.once("close", code => {
-          clearTimeout(timer);
-          if (code && streamProcesses.get(guildId) === child) {
-            console.error(`yt-dlp exited ${code}: ${streamError.trim() || "unknown error"}`);
+    // 1. FAST PATH: Direct YouTube InnerTube (ANDROID_VR -> VISIONOS -> IOS -> TV_EMBEDDED) — starts in <1s!
+    if (/^[\w-]{11}$/.test(track.id)) {
+      const directYt = await fetchDirectYouTubePlayerStream(track.id, q.state.volume, controller.signal);
+      if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
+      if (directYt) {
+        input = directYt.stream;
+        inputType = directYt.inputType;
+        if (directYt.durationMs) {
+          track.durationMs = directYt.durationMs;
+          if (q.state.current?.id === track.id) {
+            q.state.current.durationMs = directYt.durationMs;
           }
-          done(false);
-        });
-      });
-
-      if (!ytDlpOk) {
-        try { child.kill("SIGKILL"); } catch {}
+        }
+        resolvedDirect = true;
       }
     }
 
-    if (!ytDlpOk) {
+    // 2. SECONDARY PATH: yt-dlp (only if Direct InnerTube failed)
+    if (!resolvedDirect) {
+      const cookiesPath = getYtCookiesPath();
+      if (process.platform !== "linux" || cookiesPath) {
+        const ytdlpArgs = [
+          "--no-playlist",
+          "--no-warnings",
+          "--no-check-certificates",
+          "--no-cache-dir",
+          "--no-part",
+          "--force-ipv4",
+          "--js-runtimes", "node",
+          "--extractor-args", cookiesPath ? "youtube:player_client=web,mweb,tv" : "youtube:player_client=android_vr,tv,ios",
+          "--buffer-size", "32K",
+          "-f", "bestaudio[acodec=opus][ext=webm]/251/250/249",
+          "-o", "-",
+        ];
+        if (cookiesPath) {
+          ytdlpArgs.push("--cookies", cookiesPath);
+        }
+        ytdlpArgs.push(track.streamUrl);
+        const child = spawn(ytDlpPath(), ytdlpArgs, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+        let streamError = "";
+        child.on("error", error => console.error("YouTube stream failed", error));
+        child.stderr.on("data", chunk => { streamError += String(chunk); if (streamError.length > 4000) streamError = streamError.slice(-4000); });
+        streamProcesses.set(guildId, child);
+
+        const waitTimeout = cookiesPath ? 8000 : 5000;
+        const ytDlpOk = await new Promise<boolean>(resolve => {
+          let settled = false;
+          const done = (ok: boolean) => { if (!settled) { settled = true; resolve(ok); } };
+          const timer = setTimeout(() => done(false), waitTimeout);
+          child.stdout.once("data", (firstChunk: Buffer) => {
+            clearTimeout(timer);
+            // Verify EBML/WebM header magic bytes (1A 45 DF A3) so WebmOpus demuxer never stalls on M4A
+            const isWebmMagic = firstChunk.length >= 4 &&
+              firstChunk[0] === 0x1a && firstChunk[1] === 0x45 && firstChunk[2] === 0xdf && firstChunk[3] === 0xa3;
+            const pass = new PassThrough({ highWaterMark: 8 * 1024 * 1024 });
+            pass.write(firstChunk);
+            child.stdout.pipe(pass);
+            input = pass;
+            inputType = isWebmMagic ? StreamType.WebmOpus : StreamType.Arbitrary;
+            done(true);
+          });
+          child.once("close", code => {
+            clearTimeout(timer);
+            if (code && streamProcesses.get(guildId) === child) {
+              console.error(`yt-dlp exited ${code}: ${streamError.trim() || "unknown error"}`);
+            }
+            done(false);
+          });
+        });
+
+        if (ytDlpOk) {
+          resolvedDirect = true;
+        } else {
+          try { child.kill("SIGKILL"); } catch {}
+        }
+      }
+    }
+
+    // 3. FALLBACK PATH: Verified SoundCloud / iTunes / Deezer
+    if (!resolvedDirect) {
       if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
       const fb = await fetchFallbackYouTubeStream(track, guildId, q.state.volume, controller.signal);
       if (!fb) throw new Error("YouTube audio stream unavailable (cloud IP blocked)");
@@ -1004,25 +1044,52 @@ async function start(guildId: string, track: Track): Promise<void> {
       inputType = StreamType.OggOpus;
     }
   }
+
   const resource = createAudioResource(input, { inlineVolume: true, inputType });
   resource.volume?.setVolume(q.state.volume / 100);
-  player.play(resource);
+  activeResources.set(guildId, resource);
+
+  // Keep startedAt = null until AudioPlayerStatus.Playing actually begins outputting real audio frames!
   if (q.state.paused) {
+    player.play(resource);
     player.pause(true);
   } else {
-    q.state.startedAt = Date.now();
+    q.state.startedAt = null;
     q.state.paused = false;
     q.state.pausedAt = null;
+    player.play(resource);
   }
   await publish(guildId);
+
   void entersState(player, AudioPlayerStatus.Playing, 20000).then(async () => {
     if (playbackSeq.get(guildId) !== seq) return;
     if (q.state.paused) {
       player.pause(true);
       return;
     }
-    q.state.startedAt = Date.now();
+    // Lock startedAt to the EXACT millisecond of real audio played by Discord!
+    q.state.startedAt = Date.now() - resource.playbackDuration;
     await publish(guildId);
+
+    // Real-time drift correction loop: keeps web progress bar & synced lyrics 100% locked to Discord audio!
+    const existingSync = syncTimers.get(guildId);
+    if (existingSync) clearInterval(existingSync);
+    const driftTimer = setInterval(() => {
+      if (playbackSeq.get(guildId) !== seq || activeResources.get(guildId) !== resource) {
+        clearInterval(driftTimer);
+        if (syncTimers.get(guildId) === driftTimer) syncTimers.delete(guildId);
+        return;
+      }
+      if (q.state.paused || q.state.startedAt == null) return;
+      const actualMs = resource.playbackDuration;
+      const displayedMs = Date.now() - q.state.startedAt;
+      if (Math.abs(actualMs - displayedMs) > 550) {
+        q.state.startedAt = Date.now() - actualMs;
+        void publish(guildId).catch(() => undefined);
+      }
+    }, 2000);
+    syncTimers.set(guildId, driftTimer);
+
     try {
       await db.guild.upsert({where:{id:guildId},create:{id:guildId,name:client.guilds.cache.get(guildId)?.name ?? guildId},update:{}});
       await db.musicHistory.create({data:{guildId,track:track as never,requestedBy:track.requestedBy}});
@@ -1030,6 +1097,12 @@ async function start(guildId: string, track: Track): Promise<void> {
   }).catch(() => undefined);
 }
 function terminateStream(guildId: string): void {
+  const syncTimer = syncTimers.get(guildId);
+  if (syncTimer) {
+    clearInterval(syncTimer);
+    syncTimers.delete(guildId);
+  }
+  activeResources.delete(guildId);
   const controller = streamAborts.get(guildId);
   if (controller) {
     controller.abort();
