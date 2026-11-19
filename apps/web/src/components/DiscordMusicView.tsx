@@ -5,7 +5,6 @@ import {
   Repeat1, Repeat2, Search, Shuffle, SkipBack, SkipForward, Square,
 } from "lucide-react";
 import type { PlayerState, Track } from "@nexa/shared";
-import { spotifyEmbedFromUrl } from "@/lib/spotify-embed";
 
 type MusicCommand = (action: string, track?: Track, value?: number | string) => void;
 
@@ -131,9 +130,6 @@ function Discover({ query, results, loading, onCommand }: { query: string; resul
       <div className="section-head compact">
         <div><span className="section-kicker">DISCOVER</span><h2>{query ? "Search results" : "Find your next track"}</h2></div>
       </div>
-      {spotifyEmbedFromUrl(query) && (
-        <div className="notice">Spotify links play in the browser. Choose “Listen in browser” above to open this link in Spotify’s player.</div>
-      )}
       {query ? (
         <div className="song-list">
           {loading ? <p className="muted">Searching...</p> : results.length ? results.map(track => (

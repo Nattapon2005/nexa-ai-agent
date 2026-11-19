@@ -75,9 +75,7 @@ export default function WorkspaceNavbar({
             aria-label="Search music"
             value={query}
             onChange={event => onSearch(event.target.value)}
-            placeholder={musicMode === "browser"
-              ? "Song, artist, or Spotify link..."
-              : "Song, artist, or YouTube link..."}
+            placeholder="Song, artist, or YouTube link..."
             disabled={!signedIn}
           />
           <button
