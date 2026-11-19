@@ -148,7 +148,14 @@ export default function WorkspaceViews(props: Props) {
             ? "Manage your community with the permissions you have in Discord."
             : signedIn ? "Set the vibe. Nexa takes care of the rest." : "Connect Discord to bring your servers and music together."}</p>
         </div>
-        {adminMode && <Link className="text-button" href="/dashboard">Back to NEXA</Link>}
+        {adminMode ? (
+          <Link className="text-button" href="/dashboard">Back to NEXA</Link>
+        ) : signedIn && (
+          <span className="nph-live-pill">
+            <i className={connected ? "online" : "reconnecting"} />
+            {connected ? "LIVE DISCORD SYNC" : "RECONNECTING..."}
+          </span>
+        )}
       </div>
 
       {!adminMode && (tab === "Music" || tab === "Dashboard") && signedIn && (
