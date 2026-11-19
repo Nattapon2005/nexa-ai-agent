@@ -5,7 +5,7 @@ import "./workspace.css";
 import "./music-modes.css";
 import "./listening-polish.css";
 
-const siteUrl = process.env.NEXTAUTH_URL || "https://nexa-music-app.onrender.com";
+const siteUrl = process.env.NEXTAUTH_URL || "https://nexamusic.duckdns.org";
 
 export const viewport: Viewport = {
   width: "device-width",
@@ -19,22 +19,19 @@ export const viewport: Viewport = {
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
   title: {
-    default: "NEXA Studio — Autonomous AI Agent & High-Fidelity Audio Workspace",
+    default: "NEXA Studio — กำลังอยู่ในระหว่างการพัฒนา (Under Development)",
     template: "%s | NEXA Studio",
   },
   description:
-    "แพลตฟอร์มผู้ช่วยอัจฉริยะ NEXA AI Agent และสตูดิโอควบคุมระบบเสียงระดับไฮเอนด์แบบเรียลไทม์ รองรับการสั่งงานด้วยเสียง ความจำระยะยาว RAG และการจัดการคิวเพลงอัจฉริยะ",
+    "NEXA Studio — ระบบแดชบอร์ดและผู้ช่วยอัจฉริยะ กำลังอยู่ในช่วงพัฒนา (Under Development) ติดตามอัปเดตและพร้อมใช้งานเร็วๆ นี้",
   applicationName: "NEXA Studio",
   keywords: [
     "NEXA",
     "NEXA Studio",
-    "AI Agent",
-    "Personal AI Secretary",
-    "Audio Workspace",
-    "Music Controller",
-    "RAG Knowledge Base",
-    "Voice Control",
-    "Next.js",
+    "Under Development",
+    "Dashboard",
+    "Music Bot",
+    "Discord",
   ],
   authors: [{ name: "Nattapon Phliwan" }],
   creator: "Nattapon Phliwan",
@@ -49,24 +46,24 @@ export const metadata: Metadata = {
     alternateLocale: ["en_US"],
     url: "/",
     siteName: "NEXA Studio",
-    title: "NEXA Studio — Autonomous AI Agent & High-Fidelity Audio Workspace",
+    title: "NEXA Studio",
     description:
-      "ผู้ช่วยอัจฉริยะ NEXA AI Agent พร้อมแดชบอร์ดควบคุมเพลงและระบบเสียงแบบเรียลไทม์ สั่งงานด้วยเสียง ภาษาธรรมชาติ และความจำระยะยาว RAG",
+      "ระบบแดชบอร์ด NEXA Studio กำลังอยู่ในช่วงพัฒนา (Under Development)",
     images: [
       {
         url: "/opengraph-image",
         width: 1200,
         height: 630,
-        alt: "NEXA Studio — Autonomous AI Agent & High-Fidelity Audio Workspace",
+        alt: "NEXA Studio — Web Dashboard (Under Development)",
         type: "image/png",
       },
     ],
   },
   twitter: {
     card: "summary_large_image",
-    title: "NEXA Studio — Autonomous AI Agent & High-Fidelity Audio Workspace",
+    title: "NEXA Studio",
     description:
-      "ผู้ช่วยอัจฉริยะ NEXA AI Agent พร้อมแดชบอร์ดควบคุมเพลงและระบบเสียงแบบเรียลไทม์ สั่งงานด้วยเสียงและความจำระยะยาว RAG",
+      "ระบบแดชบอร์ด NEXA Studio กำลังอยู่ในช่วงพัฒนา (Under Development)",
     images: ["/twitter-image"],
   },
   formatDetection: {

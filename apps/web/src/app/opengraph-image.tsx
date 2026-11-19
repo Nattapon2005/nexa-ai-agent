@@ -1,6 +1,6 @@
 import { ImageResponse } from "next/og";
 
-export const alt = "NEXA Studio — Autonomous AI Agent & High-Fidelity Audio Workspace";
+export const alt = "NEXA Studio — Web Dashboard (Under Development)";
 export const size = { width: 1200, height: 630 };
 export const contentType = "image/png";
 
@@ -13,189 +13,420 @@ export default function OpenGraphImage() {
           height: "100%",
           display: "flex",
           flexDirection: "column",
-          justifyContent: "space-between",
-          padding: "56px 64px",
-          background: "linear-gradient(135deg, #050908 0%, #0b1913 48%, #070b10 100%)",
-          color: "#f4f7f5",
+          padding: "28px",
+          background: "#08080c",
           fontFamily: "sans-serif",
+          color: "#f5f5f6",
           position: "relative",
           overflow: "hidden",
         }}
       >
-        {/* Ambient Glow Orbs */}
+        {/* Ambient Glow */}
         <div
           style={{
             position: "absolute",
-            top: "-140px",
-            right: "-100px",
-            width: "520px",
-            height: "520px",
+            top: "-100px",
+            right: "15%",
+            width: "500px",
+            height: "400px",
             borderRadius: "9999px",
-            background: "radial-gradient(circle, rgba(16,185,129,0.28) 0%, rgba(16,185,129,0) 70%)",
-          }}
-        />
-        <div
-          style={{
-            position: "absolute",
-            bottom: "-180px",
-            left: "-100px",
-            width: "480px",
-            height: "480px",
-            borderRadius: "9999px",
-            background: "radial-gradient(circle, rgba(178,255,90,0.18) 0%, rgba(178,255,90,0) 70%)",
+            background: "radial-gradient(circle, rgba(178,255,90,0.12) 0%, rgba(16,185,129,0.04) 50%, transparent 70%)",
           }}
         />
 
-        {/* Top Header Bar */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            width: "100%",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "18px" }}>
-            <div
-              style={{
-                width: "58px",
-                height: "58px",
-                borderRadius: "16px",
-                background: "linear-gradient(135deg, #b2ff5a 0%, #10b981 100%)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                color: "#06120b",
-                fontSize: "30px",
-                fontWeight: 900,
-                boxShadow: "0 10px 30px rgba(16,185,129,0.35)",
-              }}
-            >
-              N
-            </div>
-            <div style={{ display: "flex", flexDirection: "column" }}>
-              <span
-                style={{
-                  fontSize: "28px",
-                  fontWeight: 800,
-                  letterSpacing: "0.08em",
-                  color: "#ffffff",
-                }}
-              >
-                NEXA STUDIO
-              </span>
-              <span
-                style={{
-                  fontSize: "13px",
-                  fontWeight: 600,
-                  letterSpacing: "0.2em",
-                  color: "#10b981",
-                }}
-              >
-                AI AGENT & AUDIO WORKSPACE
-              </span>
-            </div>
-          </div>
-
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "10px",
-              padding: "10px 20px",
-              borderRadius: "999px",
-              background: "rgba(16, 185, 129, 0.14)",
-              border: "1px solid rgba(16, 185, 129, 0.4)",
-              color: "#a7f3d0",
-              fontSize: "15px",
-              fontWeight: 700,
-              letterSpacing: "0.06em",
-            }}
-          >
-            <div
-              style={{
-                width: "10px",
-                height: "10px",
-                borderRadius: "999px",
-                background: "#b2ff5a",
-              }}
-            />
-            LIVE REAL-TIME SYNC • 24/7
-          </div>
-        </div>
-
-        {/* Center Hero Typography */}
+        {/* Window Container */}
         <div
           style={{
             display: "flex",
             flexDirection: "column",
-            gap: "18px",
-            maxWidth: "980px",
-            marginTop: "12px",
-          }}
-        >
-          <div
-            style={{
-              fontSize: "62px",
-              fontWeight: 900,
-              lineHeight: 1.08,
-              letterSpacing: "-0.02em",
-              color: "#ffffff",
-              display: "flex",
-              flexDirection: "column",
-            }}
-          >
-            <span>Autonomous AI Secretary</span>
-            <span style={{ color: "#b2ff5a" }}>& High-Fidelity Music Engine.</span>
-          </div>
-          <div
-            style={{
-              fontSize: "24px",
-              lineHeight: 1.45,
-              color: "#9ca3af",
-              maxWidth: "880px",
-            }}
-          >
-            Real-time multi-server audio streaming, voice-activated control, long-term RAG memory, and intelligent workspace automation.
-          </div>
-        </div>
-
-        {/* Bottom Feature Pills */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "16px",
             width: "100%",
+            height: "100%",
+            borderRadius: "18px",
+            border: "1px solid #27272e",
+            background: "#0e0e13",
+            overflow: "hidden",
+            boxShadow: "0 25px 60px -15px rgba(0, 0, 0, 0.7)",
           }}
         >
-          {[
-            { title: "48kHz OggOpus", sub: "Zero-Lag Audio Stream" },
-            { title: "Personal AI Brain", sub: "RAG & Long-Term Memory" },
-            { title: "Voice Control", sub: "Thai & English Speech" },
-            { title: "Multi-Server", sub: "Live Channel Selector" },
-          ].map(item => (
+          {/* Top Window Bar */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              height: "46px",
+              padding: "0 20px",
+              borderBottom: "1px solid #24242a",
+              background: "#15151b",
+            }}
+          >
+            {/* Traffic Lights */}
+            <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+              <div style={{ width: "12px", height: "12px", borderRadius: "50%", background: "#ef4444" }} />
+              <div style={{ width: "12px", height: "12px", borderRadius: "50%", background: "#eab308" }} />
+              <div style={{ width: "12px", height: "12px", borderRadius: "50%", background: "#10b981" }} />
+            </div>
+
+            {/* URL Address Bar */}
             <div
-              key={item.title}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                padding: "4px 24px",
+                borderRadius: "8px",
+                background: "#0b0b0f",
+                border: "1px solid #27272e",
+                color: "#9ca3af",
+                fontSize: "13px",
+                fontWeight: 500,
+              }}
+            >
+              <span style={{ color: "#10b981" }}>🔒</span>
+              <span>https://nexamusic.duckdns.org</span>
+            </div>
+
+            {/* Development Badge */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                padding: "4px 12px",
+                borderRadius: "999px",
+                background: "rgba(234, 179, 8, 0.15)",
+                border: "1px solid rgba(234, 179, 8, 0.35)",
+                color: "#fde047",
+                fontSize: "12px",
+                fontWeight: 700,
+                letterSpacing: "0.05em",
+              }}
+            >
+              <div style={{ width: "6px", height: "6px", borderRadius: "50%", background: "#eab308" }} />
+              UNDER DEVELOPMENT
+            </div>
+          </div>
+
+          {/* Window Body (Sidebar + Main Workspace) */}
+          <div style={{ display: "flex", flex: 1, width: "100%", height: "calc(100% - 46px)" }}>
+            {/* Left Sidebar */}
+            <div
+              style={{
+                width: "240px",
+                borderRight: "1px solid #24242a",
+                background: "#0e0e13",
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "space-between",
+                padding: "20px 16px",
+              }}
+            >
+              {/* Brand Header */}
+              <div style={{ display: "flex", flexDirection: "column", gap: "22px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+                  <div
+                    style={{
+                      width: "38px",
+                      height: "38px",
+                      borderRadius: "10px",
+                      background: "#b2ff5a",
+                      color: "#0c1503",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      fontWeight: 900,
+                      fontSize: "20px",
+                    }}
+                  >
+                    N
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column" }}>
+                    <span style={{ fontSize: "16px", fontWeight: 800, letterSpacing: "0.05em", color: "#ffffff" }}>
+                      NEXA STUDIO
+                    </span>
+                    <span style={{ fontSize: "11px", color: "#898994" }}>Web Dashboard</span>
+                  </div>
+                </div>
+
+                {/* Nav Items */}
+                <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "10px",
+                      padding: "9px 14px",
+                      borderRadius: "8px",
+                      background: "#b2ff5a",
+                      color: "#0c1503",
+                      fontWeight: 700,
+                      fontSize: "13px",
+                    }}
+                  >
+                    <span>📊</span>
+                    <span>Dashboard</span>
+                  </div>
+                  {["🤖 AI Assistant", "🎵 Music Studio", "📋 Queue & History", "⚙️ Settings"].map((item, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "10px",
+                        padding: "9px 14px",
+                        borderRadius: "8px",
+                        color: "#898994",
+                        fontSize: "13px",
+                        fontWeight: 500,
+                      }}
+                    >
+                      <span>{item}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Bottom Server Status */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  padding: "10px 12px",
+                  borderRadius: "8px",
+                  background: "#15151b",
+                  border: "1px solid #24242a",
+                }}
+              >
+                <div style={{ width: "8px", height: "8px", borderRadius: "50%", background: "#10b981" }} />
+                <span style={{ fontSize: "12px", color: "#a7f3d0", fontWeight: 600 }}>Bot Online 24/7</span>
+              </div>
+            </div>
+
+            {/* Main Content Area */}
+            <div
               style={{
                 flex: 1,
                 display: "flex",
                 flexDirection: "column",
-                gap: "4px",
-                padding: "18px 22px",
-                borderRadius: "16px",
-                background: "rgba(255, 255, 255, 0.04)",
-                border: "1px solid rgba(255, 255, 255, 0.1)",
+                background: "#0b0b0f",
+                padding: "24px 32px",
+                justifyContent: "space-between",
               }}
             >
-              <span style={{ fontSize: "19px", fontWeight: 800, color: "#f3f4f6" }}>{item.title}</span>
-              <span style={{ fontSize: "14px", color: "#10b981", fontWeight: 600 }}>{item.sub}</span>
+              {/* Header Title */}
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                <span style={{ fontSize: "12px", fontWeight: 700, letterSpacing: "0.1em", color: "#898994" }}>
+                  THE CONTROL ROOM / NEXA STUDIO
+                </span>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <span style={{ fontSize: "30px", fontWeight: 800, color: "#ffffff" }}>Good to see you.</span>
+                  {/* Under Development Pill */}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      padding: "6px 16px",
+                      borderRadius: "999px",
+                      background: "rgba(178,255,90,0.1)",
+                      border: "1px solid rgba(178,255,90,0.3)",
+                      color: "#b2ff5a",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <span>⚡ กำลังอยู่ในส่วนพัฒนา (Under Development)</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Center 2-Column Mockup Dashboard */}
+              <div style={{ display: "flex", gap: "20px", marginTop: "14px", flex: 1 }}>
+                {/* Music Player Mockup Card */}
+                <div
+                  style={{
+                    flex: 1.1,
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                    padding: "20px",
+                    borderRadius: "14px",
+                    background: "#15151b",
+                    border: "1px solid #27272e",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "16px" }}>
+                    {/* Vinyl / Cover Art */}
+                    <div
+                      style={{
+                        width: "74px",
+                        height: "74px",
+                        borderRadius: "12px",
+                        background: "linear-gradient(135deg, #10b981 0%, #064e3b 100%)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        fontSize: "30px",
+                        boxShadow: "0 8px 20px rgba(16, 185, 129, 0.25)",
+                      }}
+                    >
+                      🎧
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                      <span style={{ fontSize: "18px", fontWeight: 700, color: "#ffffff" }}>
+                        NEXA High-Fidelity Audio
+                      </span>
+                      <span style={{ fontSize: "13px", color: "#10b981", fontWeight: 600 }}>
+                        128kbps Studio Opus • EBU R128 Loudnorm
+                      </span>
+                      <span style={{ fontSize: "11px", color: "#898994" }}>
+                        Voice Channel: General Lounge
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Progress Bar */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: "6px", margin: "14px 0" }}>
+                    <div
+                      style={{
+                        width: "100%",
+                        height: "6px",
+                        borderRadius: "999px",
+                        background: "#24242a",
+                        overflow: "hidden",
+                        display: "flex",
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: "58%",
+                          height: "100%",
+                          background: "linear-gradient(90deg, #10b981, #b2ff5a)",
+                          borderRadius: "999px",
+                        }}
+                      />
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "#898994" }}>
+                      <span>02:14</span>
+                      <span>03:48</span>
+                    </div>
+                  </div>
+
+                  {/* Playback Controls */}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      paddingTop: "6px",
+                      borderTop: "1px solid #24242a",
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: "14px", alignItems: "center" }}>
+                      <span style={{ fontSize: "16px", color: "#898994" }}>⏮</span>
+                      <div
+                        style={{
+                          width: "34px",
+                          height: "34px",
+                          borderRadius: "50%",
+                          background: "#b2ff5a",
+                          color: "#0c1503",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fontSize: "14px",
+                          fontWeight: 800,
+                        }}
+                      >
+                        ⏸
+                      </div>
+                      <span style={{ fontSize: "16px", color: "#898994" }}>⏭</span>
+                    </div>
+                    <span style={{ fontSize: "12px", color: "#9ca3af" }}>🔊 Volume 100%</span>
+                  </div>
+                </div>
+
+                {/* J.A.R.V.I.S. AI Card */}
+                <div
+                  style={{
+                    flex: 0.9,
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                    padding: "20px",
+                    borderRadius: "14px",
+                    background: "#15151b",
+                    border: "1px solid #27272e",
+                  }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                      <span style={{ fontSize: "15px", fontWeight: 700, color: "#ffffff" }}>
+                        🤖 J.A.R.V.I.S. Core
+                      </span>
+                      <span style={{ fontSize: "11px", color: "#10b981", fontWeight: 600 }}>● Online</span>
+                    </div>
+
+                    {/* Chat Bubble Mockup */}
+                    <div
+                      style={{
+                        padding: "12px 14px",
+                        borderRadius: "10px",
+                        background: "#1b1b23",
+                        border: "1px solid #27272e",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "4px",
+                      }}
+                    >
+                      <span style={{ fontSize: "11px", color: "#b2ff5a", fontWeight: 700 }}>Eiji (J.A.R.V.I.S.)</span>
+                      <span style={{ fontSize: "12px", color: "#e5e7eb", lineHeight: 1.4 }}>
+                        "พร้อมดูแลบอสและสมาชิกทุกคนในเซิร์ฟเวอร์ครับ"
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* System Metrics */}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      background: "#111116",
+                      fontSize: "11px",
+                      color: "#9ca3af",
+                    }}
+                  >
+                    <span>Latency: 15ms</span>
+                    <span style={{ color: "#10b981" }}>SSL Encrypted</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Bottom Notice */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  marginTop: "12px",
+                  paddingTop: "10px",
+                  borderTop: "1px solid #24242a",
+                  fontSize: "12px",
+                  color: "#6b7280",
+                }}
+              >
+                <span>NEXA Studio © 2026 • Powered by Next.js &amp; Discord Gateway</span>
+                <span style={{ color: "#9ca3af" }}>ระบบกำลังอยู่ในระหว่างการพัฒนาอย่างต่อเนื่อง</span>
+              </div>
             </div>
-          ))}
+          </div>
         </div>
       </div>
     ),
     { ...size },
   );
 }
-
