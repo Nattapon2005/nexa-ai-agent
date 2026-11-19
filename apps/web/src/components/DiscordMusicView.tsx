@@ -1,10 +1,10 @@
 "use client";
 
 import {
-  Activity, Disc3, Headphones, ListMusic, Music2, Pause, Play,
-  Repeat1, Repeat2, Search, Shuffle, SkipBack, SkipForward, Square,
+  Activity, Headphones, ListMusic, Music2, Search,
 } from "lucide-react";
 import type { PlayerState, Track } from "@nexa/shared";
+import NowPlayingHero from "./NowPlayingHero";
 
 type MusicCommand = (action: string, track?: Track, value?: number | string) => void;
 
@@ -22,20 +22,16 @@ type Props = {
 const formatDuration = (ms: number) =>
   `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 
-export default function DiscordMusicView({ state, connected, query, results, loading, elapsed, queueOnly, onCommand }: Props) {
-  const current = state?.current;
-
+export default function DiscordMusicView({ state, query, results, loading, queueOnly, onCommand }: Props) {
   return (
     <div className={queueOnly ? "music-view queue-focus" : "music-view"}>
+      {/* 1. Center Hero (Show-only: Big cover, title, artist, synced lyrics, NEXT strip, NO duplicate controls) */}
+      <NowPlayingHero />
+
+      {/* 2. Stats Cards below Hero (matching reference layout) */}
       <StatusCards state={state} />
 
-      <div className="section-head">
-        <div><span className="section-kicker">SONG IN DISCORD · LIVE VOICE</span><h2>Song in Discord</h2></div>
-        <span className="live-badge"><i /> {connected ? "LIVE SYNC" : "RECONNECTING"}</span>
-      </div>
-
-      <NowPlaying state={state} elapsed={elapsed} onCommand={onCommand} />
-
+      {/* 3. Search Discover & Queue Panel */}
       <div className="lower-grid">
         <Discover query={query} results={results} loading={loading} onCommand={onCommand} />
         <QueuePanel tracks={state?.upcoming ?? []} onCommand={onCommand} />
@@ -57,7 +53,7 @@ function StatusCards({ state }: { state: PlayerState | null }) {
         <div className="stat-icon purple"><Headphones size={19} /></div>
         <span>NOW PLAYING</span>
         <strong>{state?.current ? "1 track" : "Nothing yet"}</strong>
-        <small>{state?.current?.artist ?? "Start with a song search"}</small>
+        <small>{state?.current?.artist ?? "ค้นหาเพลงเพื่อเริ่มเล่น"}</small>
       </div>
       <div className="stat">
         <div className="stat-icon blue"><ListMusic size={19} /></div>
@@ -66,61 +62,6 @@ function StatusCards({ state }: { state: PlayerState | null }) {
         <small>In the queue</small>
       </div>
     </div>
-  );
-}
-
-function NowPlaying({ state, elapsed, onCommand }: { state: PlayerState | null; elapsed: number; onCommand: MusicCommand }) {
-  const current = state?.current;
-  const canResume = Boolean(current || state?.previous?.length);
-  const isPausedOrStopped = !current || Boolean(state?.paused);
-  const progress = current?.durationMs ? `${elapsed / current.durationMs * 100}%` : "0%";
-  const loopMode = state?.loop ?? "off";
-  const nextLoopMode = loopMode === "off" ? "song" : loopMode === "song" ? "queue" : "off";
-  const loopLabel = loopMode === "song" ? "One" : loopMode === "queue" ? "Queue" : "Off";
-
-  return (
-    <section className={`now-card ${current && !state?.paused ? "is-playing" : ""}`}>
-      <div className="artwork">
-        {current?.artwork
-          ? <img src={current.artwork} alt="Album cover" />
-          : <div className="art-placeholder"><Disc3 size={70} /></div>}
-      </div>
-      <div className="now-info">
-        <span className="section-kicker">
-          {current && state?.paused && state?.startedAt == null ? "STOPPED · " : ""}CURRENT TRACK - {current?.source === "itunes-preview" ? "30 SECOND PREVIEW" : "FULL TRACK"}
-        </span>
-        <h2>{current?.title ?? "Your stage is waiting"}</h2>
-        <p>{current?.artist ?? "Find a song and start the music"}</p>
-        <div className="progress"><span style={{ width: progress }} /></div>
-        <div className="time-row">
-          <span>{formatDuration(elapsed)}</span>
-          <span>{formatDuration(current?.durationMs ?? 0)}</span>
-        </div>
-        <div className="controls">
-          <button onClick={() => onCommand("shuffle")} className={state?.shuffle ? "active-control" : ""} aria-label="Shuffle"><Shuffle size={18} /></button>
-          <button onClick={() => onCommand("previous")} aria-label="Previous"><SkipBack size={20} /></button>
-          <button disabled={!canResume} className="play-button" onClick={() => onCommand(isPausedOrStopped ? "resume" : "pause")} aria-label={isPausedOrStopped ? "Resume" : "Pause"}>
-            {isPausedOrStopped ? <Play size={22} fill="currentColor" /> : <Pause size={22} fill="currentColor" />}
-          </button>
-          <button disabled={!current} onClick={() => onCommand("stop")} aria-label="Stop and clear queue" title="Stop and clear queue"><Square size={18} /></button>
-          <button onClick={() => onCommand("skip")} aria-label="Skip"><SkipForward size={20} /></button>
-          <button
-            onClick={() => onCommand("loop", undefined, nextLoopMode)}
-            className={`repeat-control ${loopMode !== "off" ? "active-control" : ""}`}
-            aria-label={`Repeat: ${loopLabel}`}
-            aria-pressed={loopMode !== "off"}
-            title={`Repeat: ${loopLabel}. Click to change mode.`}
-          >
-            {loopMode === "song" ? <Repeat1 size={19} /> : <Repeat2 size={19} />}
-            <span>{loopLabel}</span>
-          </button>
-        </div>
-      </div>
-      <div className="wave">
-        {[16, 28, 42, 24, 56, 37, 20, 44, 62, 31, 49, 20, 36, 58, 29, 18].map((height, index) =>
-          <span key={index} style={{ height, animationDelay: `${index * -0.09}s` }} />)}
-      </div>
-    </section>
   );
 }
 
@@ -148,8 +89,8 @@ function Discover({ query, results, loading, onCommand }: { query: string; resul
       ) : (
         <div className="discover-card">
           <div className="discover-icon"><Search size={25} /></div>
-          <h3>The perfect song is one search away.</h3>
-          <p>Search above for a 30-second preview, or paste a YouTube link for an available full track in Discord.</p>
+          <h3>ค้นหาเพลงเพื่อเริ่มเล่น</h3>
+          <p>พิมพ์ชื่อเพลง ศิลปิน หรือวางลิงก์ YouTube ในช่องค้นหาด้านบนเพื่อเริ่มเล่นเพลง</p>
         </div>
       )}
     </section>

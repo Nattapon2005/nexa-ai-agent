@@ -4,7 +4,8 @@ import { adminNav, workspaceNav, type Guild } from "./navigation";
 import Sidebar from "./Sidebar";
 import WorkspaceNavbar from "./WorkspaceNavbar";
 import WorkspaceViews from "./WorkspaceViews";
-import DiscordMiniPlayer from "./DiscordMiniPlayer";
+import BottomPlayer from "./BottomPlayer";
+import { PlayerProvider } from "@/context/PlayerContext";
 import { spotifyEmbedFromUrl } from "@/lib/spotify-embed";
 import { emptyState, type LoopMode, type PlayerState, type Track } from "@nexa/shared";
 import { type BrowserPlayerAction } from "./PersonalPlayer";
@@ -538,101 +539,102 @@ export default function Dashboard({
     : 0;
 
   return (
-    <div className={["shell", adminMode && "admin-shell", sidebarCollapsed && "sidebar-collapsed"].filter(Boolean).join(" ")}>
-      <Sidebar
-        adminMode={adminMode}
-        tab={tab}
-        onNavigate={setTab}
-        open={drawerOpen}
-        onClose={closeDrawer}
-        signedIn={signedIn}
-        name={userName}
-      />
-
-      <main className="main" inert={drawerOpen}>
-        <WorkspaceNavbar
+    <PlayerProvider
+      state={state}
+      baseElapsed={elapsed}
+      volume={volume}
+      pending={!!pending}
+      connected={connected}
+      activeTab={tab}
+      onCommand={command}
+      onVolumeChange={setVolume}
+      onNavigate={setTab}
+    >
+      <div className={["shell", adminMode && "admin-shell", sidebarCollapsed && "sidebar-collapsed"].filter(Boolean).join(" ")}>
+        <Sidebar
           adminMode={adminMode}
-          avatar={avatar}
-          canAdmin={canAdmin}
-          connected={connected}
-          drawerOpen={drawerOpen}
-          guildId={guildId}
-          guilds={guilds}
-          listening={listening}
-          musicMode={musicMode}
-          name={userName}
-          query={query}
-          sidebarCollapsed={sidebarCollapsed}
-          signedIn={signedIn}
-          voiceChannelId={state?.voiceChannelId ?? null}
-          onSelectChannel={channelId => command("join_channel", undefined, undefined, channelId)}
-          onLeaveChannel={() => command("leave_channel")}
-          onOpenDrawer={() => setDrawerOpen(true)}
-          onSearch={value => { setQuery(value); if (tab !== "Dashboard" && tab !== "Music") setTab("Music"); }}
-          onSelectGuild={selectGuild}
-          onToggleSidebar={toggleSidebar}
-          onVoiceSearch={voiceSearch}
-          onNavigate={setTab}
-        />
-
-        <WorkspaceViews
-          adminMode={adminMode}
-          avatar={avatar}
-          browserSignal={browserSignal}
-          connected={connected}
-          discordUserId={discordUserId}
-          elapsed={elapsed}
-          email={email}
-          guildId={guildId}
-          guilds={guilds}
-          guildsLoading={guildsLoading}
-          isAdmin={isAdmin}
-          listening={listening}
-          loading={loading}
-          musicMode={musicMode}
-          notice={notice}
-          pending={pending}
-          query={query}
-          results={results}
-          signedIn={signedIn}
-          state={state}
           tab={tab}
-          userName={userName}
-          volume={volume}
-          onCommand={command}
-          onMusicModeChange={mode => { setMusicMode(mode); setNotice(""); }}
-          onSearch={setQuery}
-          onSelectGuild={selectGuild}
-          onVolumeChange={setVolume}
-          onBrowserAction={setBrowserSignal}
           onNavigate={setTab}
+          open={drawerOpen}
+          onClose={closeDrawer}
+          signedIn={signedIn}
+          name={userName}
         />
 
-        {!adminMode && !personalMode && (
-          <DiscordMiniPlayer
-            current={current}
-            canResume={Boolean(state?.previous?.length)}
-            paused={state?.paused}
-            loop={state?.loop}
-            pending={!!pending}
+        <main className="main" inert={drawerOpen}>
+          <WorkspaceNavbar
+            adminMode={adminMode}
+            avatar={avatar}
+            canAdmin={canAdmin}
+            connected={connected}
+            drawerOpen={drawerOpen}
+            guildId={guildId}
+            guilds={guilds}
+            listening={listening}
+            musicMode={musicMode}
+            name={userName}
+            query={query}
+            sidebarCollapsed={sidebarCollapsed}
+            signedIn={signedIn}
+            voiceChannelId={state?.voiceChannelId ?? null}
+            onSelectChannel={channelId => command("join_channel", undefined, undefined, channelId)}
+            onLeaveChannel={() => command("leave_channel")}
+            onOpenDrawer={() => setDrawerOpen(true)}
+            onSearch={value => { setQuery(value); if (tab !== "Dashboard" && tab !== "Music") setTab("Music"); }}
+            onSelectGuild={selectGuild}
+            onToggleSidebar={toggleSidebar}
+            onVoiceSearch={voiceSearch}
+            onNavigate={setTab}
+          />
+
+          <WorkspaceViews
+            adminMode={adminMode}
+            avatar={avatar}
+            browserSignal={browserSignal}
+            connected={connected}
+            discordUserId={discordUserId}
+            elapsed={elapsed}
+            email={email}
+            guildId={guildId}
+            guilds={guilds}
+            guildsLoading={guildsLoading}
+            isAdmin={isAdmin}
+            listening={listening}
+            loading={loading}
+            musicMode={musicMode}
+            notice={notice}
+            pending={pending}
+            query={query}
+            results={results}
+            signedIn={signedIn}
+            state={state}
+            tab={tab}
+            userName={userName}
             volume={volume}
             onCommand={command}
+            onMusicModeChange={mode => { setMusicMode(mode); setNotice(""); }}
+            onSearch={setQuery}
+            onSelectGuild={selectGuild}
             onVolumeChange={setVolume}
+            onBrowserAction={setBrowserSignal}
+            onNavigate={setTab}
           />
-        )}
-      </main>
 
-      <nav className="mobile-nav" aria-label="Quick navigation" inert={drawerOpen}>
-        {visibleNav
-          .filter(item => (adminMode
-            ? ["Overview", "Users", "Servers"]
-            : ["Music", "Queue", "AI Assistant"]).includes(item.label))
-          .map(({ label, icon: Icon }) => (
-            <button key={label} onClick={() => setTab(label)} className={tab === label ? "active" : ""}>
-              <Icon size={20} /><span>{label}</span>
-            </button>
-          ))}
-      </nav>
-    </div>
+          {!adminMode && !personalMode && <BottomPlayer />}
+        </main>
+
+        <nav className="mobile-nav" aria-label="Quick navigation" inert={drawerOpen}>
+          {visibleNav
+            .filter(item => (adminMode
+              ? ["Overview", "Users", "Servers"]
+              : ["Music", "Queue", "AI Assistant"]).includes(item.label))
+            .map(({ label, icon: Icon }) => (
+              <button key={label} onClick={() => setTab(label)} className={tab === label ? "active" : ""}>
+                <Icon size={20} /><span>{label}</span>
+              </button>
+            ))}
+        </nav>
+      </div>
+    </PlayerProvider>
   );
 }

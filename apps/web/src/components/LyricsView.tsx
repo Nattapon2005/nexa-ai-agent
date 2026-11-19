@@ -1,0 +1,143 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Mic2 } from "lucide-react";
+import { usePlayer } from "@/context/PlayerContext";
+import { fetchSyncedLyrics, type LyricsResult } from "@/lib/lyrics";
+
+type LyricsViewProps = {
+  fullScreen?: boolean;
+};
+
+export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
+  const { current, elapsed, durationMs, onSeek } = usePlayer();
+  const [result, setResult] = useState<LyricsResult | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const lineRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // Fetch lyrics whenever current track changes
+  useEffect(() => {
+    if (!current) {
+      setResult(null);
+      setLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoading(true);
+
+    fetchSyncedLyrics(current.title, current.artist, durationMs || current.durationMs, controller.signal)
+      .then(data => {
+        if (!controller.signal.aborted) {
+          setResult(data);
+          setLoading(false);
+        }
+      })
+      .catch(err => {
+        if ((err as Error)?.name !== "AbortError") {
+          setResult({ status: "not_found", lines: [], plain: null });
+          setLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [current?.id, current?.title, current?.artist, current?.durationMs, durationMs]);
+
+  // Determine the currently active lyric line index based on elapsed ms
+  const activeIndex = useMemo(() => {
+    const lines = result?.lines ?? [];
+    if (lines.length === 0) return -1;
+
+    let idx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (elapsed >= lines[i]!.timeMs) {
+        idx = i;
+      } else {
+        break;
+      }
+    }
+    return idx === -1 ? 0 : idx;
+  }, [result?.lines, elapsed]);
+
+  // Smooth scroll inside the lyrics container so active line stays centered
+  useEffect(() => {
+    if (activeIndex < 0) return;
+    const container = containerRef.current;
+    const activeEl = lineRefs.current[activeIndex];
+    if (!container || !activeEl) return;
+
+    const targetScrollTop =
+      activeEl.offsetTop - container.clientHeight / 2 + activeEl.clientHeight / 2;
+
+    container.scrollTo({
+      top: Math.max(0, targetScrollTop),
+      behavior: "smooth",
+    });
+  }, [activeIndex, current?.id]);
+
+  if (!current) {
+    return (
+      <div className={`lyrics-view-empty ${fullScreen ? "full" : ""}`}>
+        <Mic2 size={22} />
+        <span>ค้นหาเพลงเพื่อเริ่มเล่น</span>
+      </div>
+    );
+  }
+
+  if (loading) {
+    return (
+      <div className={`lyrics-view-empty ${fullScreen ? "full" : ""}`} role="status">
+        <span className="lyrics-loading-pulse">กำลังค้นหาเนื้อเพลง...</span>
+      </div>
+    );
+  }
+
+  if (!result || result.status === "not_found" || result.lines.length === 0) {
+    return (
+      <div className={`lyrics-view-empty ${fullScreen ? "full" : ""}`}>
+        <Mic2 size={22} />
+        <span>ไม่พบเนื้อเพลง</span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      className={`lyrics-scroll-container ${fullScreen ? "lyrics-fullscreen" : ""}`}
+      aria-label="เนื้อเพลงซิงก์ตามเวลา"
+    >
+      <div className="lyrics-spacer" />
+      {result.lines.map((line, index) => {
+        const isActive = index === activeIndex;
+        const isPast = index < activeIndex;
+        const distance = Math.abs(index - activeIndex);
+
+        return (
+          <button
+            key={`${line.timeMs}-${index}`}
+            ref={el => {
+              lineRefs.current[index] = el;
+            }}
+            type="button"
+            onClick={() => onSeek(line.timeMs)}
+            className={[
+              "lyric-line",
+              isActive && "active",
+              isPast && "past",
+              distance === 1 && "near",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            title="คลิกเพื่อข้ามไปยังท่อนนี้"
+          >
+            {line.text}
+          </button>
+        );
+      })}
+      <div className="lyrics-spacer" />
+    </div>
+  );
+}
