@@ -18,7 +18,7 @@ type NowPlayingHeroProps = {
 };
 
 export default function NowPlayingHero({ lyricsSlot }: NowPlayingHeroProps) {
-  const { state, current, elapsed, durationMs, isPlaying, lyricsOpen, onToggleQueue } = usePlayer();
+  const { state, current, elapsed, durationMs, isPlaying, connected, lyricsOpen, onToggleQueue } = usePlayer();
 
   const upcoming = state?.upcoming ?? [];
   const nextPreviewTracks = upcoming.slice(0, 3);
@@ -32,6 +32,19 @@ export default function NowPlayingHero({ lyricsSlot }: NowPlayingHeroProps) {
     >
       {/* Ambient Background Glow */}
       <div className="nph-ambient-glow" />
+
+      {/* Top Sync Pill & Audio Quality Tag */}
+      <div className="nph-top-bar">
+        <span className="nph-live-pill">
+          <i className={connected ? "online" : "reconnecting"} />
+          {connected ? "LIVE DISCORD SYNC" : "RECONNECTING..."}
+        </span>
+        {current && (
+          <span className="nph-source-tag">
+            {current.source === "itunes-preview" ? "30S PREVIEW" : "STUDIO 48KHZ OPUS"}
+          </span>
+        )}
+      </div>
 
       {!current ? (
         /* Empty State: ถ้ายังไม่มีเพลง ให้แสดง "ค้นหาเพลงเพื่อเริ่มเล่น" */
@@ -62,7 +75,7 @@ export default function NowPlayingHero({ lyricsSlot }: NowPlayingHeroProps) {
 
             <div className="nph-meta">
               <span className="nph-kicker">
-                {state?.paused ? "PAUSED" : "NOW PLAYING"} · {current.source === "itunes-preview" ? "30S PREVIEW" : "STUDIO 48KHZ OPUS"}
+                {state?.paused ? "PAUSED" : "NOW PLAYING"}
               </span>
               <h2 className="nph-title" title={current.title}>
                 {current.title}

@@ -136,32 +136,43 @@ export default function WorkspaceViews(props: Props) {
     );
   }
 
+  const isMusicOrDashboard = !adminMode && (tab === "Music" || tab === "Dashboard") && signedIn;
+
   return (
     <div className="content">
-      <div className="eyebrow">
-        {adminMode ? "COMMUNITY MANAGEMENT" : "THE CONTROL ROOM"} <span> / </span> {selected?.name ?? "NEXA"}
-      </div>
-      <div className="page-title">
+      <div
+        className="eyebrow"
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 12,
+          marginBottom: isMusicOrDashboard ? 16 : undefined,
+        }}
+      >
         <div>
-          <h1>{tab === "Dashboard" ? "Good to see you." : tab}</h1>
-          <p>{adminMode
-            ? "Manage your community with the permissions you have in Discord."
-            : signedIn ? "Set the vibe. Nexa takes care of the rest." : "Connect Discord to bring your servers and music together."}</p>
+          {adminMode ? "COMMUNITY MANAGEMENT" : "THE CONTROL ROOM"} <span> / </span> {selected?.name ?? "NEXA"}
         </div>
-        {adminMode ? (
-          <Link className="text-button" href="/dashboard">Back to NEXA</Link>
-        ) : signedIn && (
-          <span className="nph-live-pill">
-            <i className={connected ? "online" : "reconnecting"} />
-            {connected ? "LIVE DISCORD SYNC" : "RECONNECTING..."}
-          </span>
+        {isMusicOrDashboard && (
+          <div className="music-mode-switch" style={{ margin: 0 }} role="group" aria-label="Music playback mode">
+            <button type="button" className={musicMode === "discord" ? "selected" : ""} aria-pressed={musicMode === "discord"} onClick={() => onMusicModeChange("discord")}>Song in Discord</button>
+            <button type="button" className={musicMode === "browser" ? "selected" : ""} aria-pressed={musicMode === "browser"} onClick={() => onMusicModeChange("browser")}>Listen in browser</button>
+          </div>
         )}
       </div>
 
-      {!adminMode && (tab === "Music" || tab === "Dashboard") && signedIn && (
-        <div className="music-mode-switch" role="group" aria-label="Music playback mode">
-          <button type="button" className={musicMode === "discord" ? "selected" : ""} aria-pressed={musicMode === "discord"} onClick={() => onMusicModeChange("discord")}>Song in Discord</button>
-          <button type="button" className={musicMode === "browser" ? "selected" : ""} aria-pressed={musicMode === "browser"} onClick={() => onMusicModeChange("browser")}>Listen in browser</button>
+      {!isMusicOrDashboard && (
+        <div className="page-title">
+          <div>
+            <h1>{tab === "Dashboard" ? "Good to see you." : tab}</h1>
+            <p>{adminMode
+              ? "Manage your community with the permissions you have in Discord."
+              : signedIn ? "Set the vibe. Nexa takes care of the rest." : "Connect Discord to bring your servers and music together."}</p>
+          </div>
+          {adminMode && (
+            <Link className="text-button" href="/dashboard">Back to NEXA</Link>
+          )}
         </div>
       )}
 
