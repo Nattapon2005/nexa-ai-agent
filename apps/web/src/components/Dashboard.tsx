@@ -10,6 +10,36 @@ import { spotifyEmbedFromUrl } from "@/lib/spotify-embed";
 import { emptyState, type LoopMode, type PlayerState, type Track } from "@nexa/shared";
 import { type BrowserPlayerAction } from "./PersonalPlayer";
 
+type WirePlayerState = Partial<PlayerState> & {
+  serverNow?: number;
+  positionMs?: number;
+};
+
+function normalizePlayerState(guildId: string, raw: WirePlayerState | null | undefined): PlayerState | null {
+  if (!raw) return null;
+  const localNow = Date.now();
+  let startedAt = raw.startedAt ?? null;
+  let pausedAt = raw.pausedAt ?? null;
+
+  if (typeof raw.positionMs === "number" && Number.isFinite(raw.positionMs) && raw.startedAt != null) {
+    startedAt = localNow - Math.max(0, raw.positionMs);
+    pausedAt = raw.paused ? localNow : null;
+  } else if (typeof raw.serverNow === "number" && Number.isFinite(raw.serverNow)) {
+    const skew = localNow - raw.serverNow;
+    if (startedAt != null) startedAt += skew;
+    if (pausedAt != null) pausedAt += skew;
+  }
+
+  return {
+    ...emptyState(guildId),
+    ...raw,
+    startedAt,
+    pausedAt,
+    upcoming: Array.isArray(raw.upcoming) ? raw.upcoming : [],
+    previous: Array.isArray(raw.previous) ? raw.previous : [],
+  };
+}
+
 function applyOptimisticState(
   prev: PlayerState | null,
   guildId: string,
@@ -287,18 +317,9 @@ export default function Dashboard({
   useEffect(() => {
     if (!guildId) { setConnected(false); return; }
     let poll: ReturnType<typeof setInterval> | undefined;
-    const normalizeState = (raw: Partial<PlayerState> | null | undefined): PlayerState | null => {
-      if (!raw) return null;
-      return {
-        ...emptyState(guildId),
-        ...raw,
-        upcoming: Array.isArray(raw.upcoming) ? raw.upcoming : [],
-        previous: Array.isArray(raw.previous) ? raw.previous : [],
-      };
-    };
     const syncState = () => fetch(`/api/guilds/${guildId}/state`, { cache: "no-store" })
       .then(response => response.ok ? response.json() : Promise.reject())
-      .then(data => setState(normalizeState(data)))
+      .then(data => setState(normalizePlayerState(guildId, data)))
       .catch(() => undefined);
     const events = new EventSource(`/api/guilds/${guildId}/events`);
     events.onopen = () => {
@@ -311,7 +332,7 @@ export default function Dashboard({
       if (!poll) poll = setInterval(syncState, 2000);
     };
     events.onmessage = event => {
-      try { setState(normalizeState(JSON.parse(event.data))); } catch {}
+      try { setState(normalizePlayerState(guildId, JSON.parse(event.data))); } catch {}
     };
     void syncState();
     return () => {
@@ -368,12 +389,12 @@ export default function Dashboard({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, track, value, voiceChannelId }),
       });
-      const data = await response.json() as { ok?: boolean; error?: string; state?: PlayerState };
+      const data = await response.json() as { ok?: boolean; error?: string; state?: WirePlayerState };
       if (!response.ok) {
         setNotice(data.error ?? "Command failed");
-        if (data.state && seq === commandSeqRef.current) setState(data.state);
+        if (data.state && seq === commandSeqRef.current) setState(normalizePlayerState(guildId, data.state));
       } else if (data.state && seq === commandSeqRef.current) {
-        setState(data.state);
+        setState(normalizePlayerState(guildId, data.state));
         if (action === "join_channel") setNotice("เชื่อมต่อห้องเสียงเรียบร้อยแล้ว");
       }
     } catch {

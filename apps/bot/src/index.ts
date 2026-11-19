@@ -39,7 +39,15 @@ const queueFor = (id: string) => { let q = queues.get(id); if (!q) { q = new Gui
 const nextSeq = (guildId: string) => { const next = (playbackSeq.get(guildId) ?? 0) + 1; playbackSeq.set(guildId, next); return next; };
 const publish = async (guildId: string) => {
   const state = queueFor(guildId).state;
-  const payload = JSON.stringify(state);
+  const activeRes = activeResources.get(guildId);
+  const serverNow = Date.now();
+  const positionMs =
+    state.current && activeRes && state.startedAt != null
+      ? activeRes.playbackDuration
+      : state.current && state.startedAt != null
+        ? Math.max(0, (state.paused ? state.pausedAt ?? serverNow : serverNow) - state.startedAt)
+        : 0;
+  const payload = JSON.stringify({ ...state, serverNow, positionMs });
   await Promise.all([
     redis.set(`nexa:state:${guildId}`, payload, "EX", 86400),
     redis.publish(`nexa:events:${guildId}`, payload),
@@ -691,126 +699,147 @@ async function fetchDirectYouTubePlayerStream(
     let isWebmOpus = false;
     let matchedClientName = "";
 
-    for (const profile of innerTubeClients) {
-      if (signal.aborted) return null;
-      try {
-        const playerRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(profile.userAgent ? { "User-Agent": profile.userAgent } : {}),
-            ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
+    // Race all 4 InnerTube clients in parallel so the fastest unblocked client wins in ~0.4s!
+    type ResolvedCandidate = {
+      chosenUrl: string;
+      totalLen: number;
+      durationMs?: number;
+      isWebmOpus: boolean;
+      firstChunk: Buffer;
+      clientName: string;
+    };
+
+    const probeClient = async (
+      profile: { name: string; client: Record<string, unknown>; userAgent?: string },
+    ): Promise<ResolvedCandidate> => {
+      if (signal.aborted) throw new Error("aborted");
+      const reqSignal = AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000);
+      const playerRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(profile.userAgent ? { "User-Agent": profile.userAgent } : {}),
+          ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
+        },
+        body: JSON.stringify({
+          videoId,
+          context: {
+            client: profile.client,
+            ...(profile.name === "TV_EMBEDDED"
+              ? { thirdParty: { embedUrl: "https://www.youtube.com/" } }
+              : {}),
           },
-          body: JSON.stringify({
-            videoId,
-            context: {
-              client: profile.client,
-              ...(profile.name === "TV_EMBEDDED"
-                ? { thirdParty: { embedUrl: "https://www.youtube.com/" } }
-                : {}),
-            },
-            contentCheckOk: true,
-            racyCheckOk: true,
-          }),
-          signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
-        });
-        if (!playerRes.ok) continue;
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+        signal: reqSignal,
+      });
+      if (!playerRes.ok) throw new Error(`HTTP ${playerRes.status}`);
 
-        const data = (await playerRes.json()) as {
-          playabilityStatus?: { status?: string };
-          videoDetails?: { lengthSeconds?: string; title?: string };
-          streamingData?: {
-            adaptiveFormats?: Array<{
-              itag?: number;
-              mimeType?: string;
-              url?: string;
-              contentLength?: string;
-            }>;
-          };
+      const data = (await playerRes.json()) as {
+        playabilityStatus?: { status?: string };
+        videoDetails?: { lengthSeconds?: string; title?: string };
+        streamingData?: {
+          adaptiveFormats?: Array<{
+            itag?: number;
+            mimeType?: string;
+            url?: string;
+            contentLength?: string;
+          }>;
         };
+      };
 
-        if (data.playabilityStatus?.status !== "OK") continue;
-        const audioFormats = (data.streamingData?.adaptiveFormats ?? []).filter(f => f.mimeType?.startsWith("audio/") && f.url);
-        const chosen =
-          audioFormats.find(f => f.mimeType?.includes("webm") && f.mimeType?.includes("opus")) ??
-          audioFormats[0];
-        if (!chosen?.url) continue;
+      if (data.playabilityStatus?.status !== "OK") throw new Error("not ok");
+      const audioFormats = (data.streamingData?.adaptiveFormats ?? []).filter(f => f.mimeType?.startsWith("audio/") && f.url);
+      const chosen =
+        audioFormats.find(f => f.mimeType?.includes("webm") && f.mimeType?.includes("opus")) ??
+        audioFormats[0];
+      if (!chosen?.url) throw new Error("no audio format");
 
-        const candLen = Number(chosen.contentLength ?? 0);
-        const firstEnd = candLen > 0 ? Math.min(131071, candLen - 1) : 131071;
-        const firstRes = await fetch(chosen.url, {
-          headers: { Range: `bytes=0-${firstEnd}` },
-          signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
-        });
-        if (!firstRes.ok && firstRes.status !== 206) continue;
-        const firstChunk = Buffer.from(await firstRes.arrayBuffer());
-        if (!firstChunk.length) continue;
+      const candLen = Number(chosen.contentLength ?? 0);
+      const firstEnd = candLen > 0 ? Math.min(131071, candLen - 1) : 131071;
+      const chunkSignal = AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(2500)]) : AbortSignal.timeout(2500);
+      const firstRes = await fetch(chosen.url, {
+        headers: { Range: `bytes=0-${firstEnd}` },
+        signal: chunkSignal,
+      });
+      if (!firstRes.ok && firstRes.status !== 206) throw new Error("chunk blocked");
+      const firstChunk = Buffer.from(await firstRes.arrayBuffer());
+      if (!firstChunk.length) throw new Error("empty chunk");
 
-        chosenUrl = chosen.url;
-        totalLen = candLen;
-        durationMs = Number(data.videoDetails?.lengthSeconds ?? 0) * 1000 || undefined;
-        isWebmOpus = Boolean(chosen.mimeType?.includes("webm") && chosen.mimeType?.includes("opus"));
-        matchedClientName = profile.name;
+      return {
+        chosenUrl: chosen.url,
+        totalLen: candLen,
+        durationMs: Number(data.videoDetails?.lengthSeconds ?? 0) * 1000 || undefined,
+        isWebmOpus: Boolean(chosen.mimeType?.includes("webm") && chosen.mimeType?.includes("opus")),
+        firstChunk,
+        clientName: profile.name,
+      };
+    };
 
-        if (isWebmOpus) {
-          const pass = new PassThrough({ highWaterMark: 8 * 1024 * 1024 });
-          pass.write(firstChunk);
+    const winner = await Promise.any(innerTubeClients.map(p => probeClient(p))).catch(() => null);
+    if (!winner) return null;
 
-          void (async () => {
-            try {
-              let offset = firstChunk.length;
-              const chunkSize = 1024 * 1024; // 1MB chunks for smoother streaming with fewer round-trips
-              while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
-                const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
-                let buf: Buffer | null = null;
-                for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
-                  try {
-                    const chunkSignal = AbortSignal.any
-                      ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
-                      : AbortSignal.timeout(10_000);
-                    const r = await fetch(chosenUrl, {
-                      headers: { Range: `bytes=${offset}-${end}` },
-                      signal: chunkSignal,
-                    });
-                    if (r.ok || r.status === 206) {
-                      buf = Buffer.from(await r.arrayBuffer());
-                      break;
-                    }
-                  } catch {
-                    if (signal.aborted) break;
-                    await new Promise(res => setTimeout(res, 250 * (attempt + 1)));
-                  }
+    chosenUrl = winner.chosenUrl;
+    totalLen = winner.totalLen;
+    durationMs = winner.durationMs;
+    isWebmOpus = winner.isWebmOpus;
+    matchedClientName = winner.clientName;
+    const firstChunk = winner.firstChunk;
+
+    if (isWebmOpus) {
+      const pass = new PassThrough({ highWaterMark: 8 * 1024 * 1024 });
+      pass.write(firstChunk);
+
+      void (async () => {
+        try {
+          let offset = firstChunk.length;
+          const chunkSize = 1024 * 1024;
+          while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
+            const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
+            let buf: Buffer | null = null;
+            for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+              try {
+                const chunkSignal = AbortSignal.any
+                  ? AbortSignal.any([signal, AbortSignal.timeout(8_000)])
+                  : AbortSignal.timeout(8_000);
+                const r = await fetch(chosenUrl, {
+                  headers: { Range: `bytes=${offset}-${end}` },
+                  signal: chunkSignal,
+                });
+                if (r.ok || r.status === 206) {
+                  buf = Buffer.from(await r.arrayBuffer());
+                  break;
                 }
-                if (!buf || !buf.length) break;
-                offset += buf.length;
-                if (!pass.write(buf)) {
-                  await new Promise<void>(res => pass.once("drain", res));
-                }
-                if (totalLen === 0 && buf.length < chunkSize) break;
+              } catch {
+                if (signal.aborted) break;
+                await new Promise(res => setTimeout(res, 200 * (attempt + 1)));
               }
-            } catch {
-              // stream aborted or completed
-            } finally {
-              pass.end();
             }
-          })();
-
-          console.log(`[bot] Playing 100% exact YouTube InnerTube (${matchedClientName}) WebmOpus stream for ${videoId}`);
-          return { stream: pass, inputType: StreamType.WebmOpus, durationMs };
+            if (!buf || !buf.length) break;
+            offset += buf.length;
+            if (!pass.write(buf)) {
+              await new Promise<void>(res => pass.once("drain", res));
+            }
+            if (totalLen === 0 && buf.length < chunkSize) break;
+          }
+        } catch {
+          // stream aborted or completed
+        } finally {
+          pass.end();
         }
+      })();
 
-        const fullRes = await fetch(chosenUrl, { signal });
-        if (!fullRes.ok) continue;
-        const fullBuf = Buffer.from(await fullRes.arrayBuffer());
-        console.log(`[bot] Playing 100% exact YouTube InnerTube (${matchedClientName}) M4A->OggOpus stream for ${videoId}`);
-        const oggStream = await transcodeBufferToOggOpus(fullBuf, volumePercent);
-        return { stream: oggStream, inputType: StreamType.OggOpus, durationMs };
-      } catch {
-        continue;
-      }
+      console.log(`[bot] Playing 100% exact YouTube InnerTube (${matchedClientName}) WebmOpus stream for ${videoId}`);
+      return { stream: pass, inputType: StreamType.WebmOpus, durationMs };
     }
 
-    return null;
+    const fullRes = await fetch(chosenUrl, { signal });
+    if (!fullRes.ok) return null;
+    const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+    console.log(`[bot] Playing 100% exact YouTube InnerTube (${matchedClientName}) M4A->OggOpus stream for ${videoId}`);
+    const oggStream = await transcodeBufferToOggOpus(fullBuf, volumePercent);
+    return { stream: oggStream, inputType: StreamType.OggOpus, durationMs };
   } catch {
     return null;
   }
@@ -822,14 +851,6 @@ async function fetchFallbackYouTubeStream(
   volumePercent: number,
   signal: AbortSignal,
 ): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
-  // 0. Direct YouTube Video-ID Audio Extraction via YouTube InnerTube (VISIONOS + VISITOR_DATA)
-  if (track.source === "youtube" && /^[\w-]{11}$/.test(track.id)) {
-    const directYt = await fetchDirectYouTubePlayerStream(track.id, volumePercent, signal);
-    if (directYt) {
-      return directYt;
-    }
-  }
-
   const rawQuery = track.source === "itunes-preview" && track.artist ? `${track.artist} ${track.title}` : track.title;
   const cleanTitle =
     rawQuery
@@ -972,7 +993,7 @@ async function start(guildId: string, track: Track): Promise<void> {
         child.stderr.on("data", chunk => { streamError += String(chunk); if (streamError.length > 4000) streamError = streamError.slice(-4000); });
         streamProcesses.set(guildId, child);
 
-        const waitTimeout = cookiesPath ? 8000 : 5000;
+        const waitTimeout = cookiesPath ? 4500 : 3500;
         const ytDlpOk = await new Promise<boolean>(resolve => {
           let settled = false;
           const done = (ok: boolean) => { if (!settled) { settled = true; resolve(ok); } };
