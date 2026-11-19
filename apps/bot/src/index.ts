@@ -50,12 +50,35 @@ function serialized(guildId: string, work: () => Promise<void>): Promise<void> {
   void next.finally(() => { if (locks.get(guildId) === next) locks.delete(guildId); }).catch(() => undefined);
   return next;
 }
+const stay247Guilds = new Set<string>();
+const trackRetryCount = new Map<string, { trackId: string; count: number }>();
+
 function connect(guildId: string, channelId: string, receive = false): AudioPlayer {
   const guild = client.guilds.cache.get(guildId);
   if (!guild) throw new Error("Bot is not in this server");
   let connection = getVoiceConnection(guildId);
-  if (!connection) connection = joinVoiceChannel({guildId, channelId, adapterCreator: guild.voiceAdapterCreator, selfDeaf: !receive});
-  else if (connection.joinConfig.channelId !== channelId || receive) connection.rejoin({channelId,selfMute:false,selfDeaf:!receive});
+  if (!connection) {
+    connection = joinVoiceChannel({ guildId, channelId, adapterCreator: guild.voiceAdapterCreator, selfDeaf: !receive });
+    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+      try {
+        await Promise.race([
+          entersState(connection!, VoiceConnectionStatus.Signalling, 5_000),
+          entersState(connection!, VoiceConnectionStatus.Connecting, 5_000),
+        ]);
+      } catch {
+        // Reconnect if 24/7 mode is enabled, otherwise destroy cleanly
+        if (stay247Guilds.has(guildId)) {
+          try {
+            connection!.rejoin({ channelId, selfMute: false, selfDeaf: !receive });
+            return;
+          } catch {}
+        }
+        try { connection!.destroy(); } catch {}
+      }
+    });
+  } else if (connection.joinConfig.channelId !== channelId || receive) {
+    connection.rejoin({ channelId, selfMute: false, selfDeaf: !receive });
+  }
   let player = players.get(guildId);
   if (!player) {
     player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
@@ -70,8 +93,18 @@ function connect(guildId: string, channelId: string, receive = false): AudioPlay
     player.on("error", error => {
       console.error("Audio error", error);
       const q = queueFor(guildId);
-      if (!q.state.current || q.state.paused) return;
-      void serialized(guildId, async () => { await advance(guildId, "skip"); }).catch(console.error);
+      const current = q.state.current;
+      if (!current || q.state.paused) return;
+      const prevRetry = trackRetryCount.get(guildId);
+      const nextRetry = prevRetry?.trackId === current.id ? prevRetry.count + 1 : 1;
+      if (nextRetry <= 1) {
+        trackRetryCount.set(guildId, { trackId: current.id, count: nextRetry });
+        console.warn(`[bot] Auto-retrying "${current.title}" after stream error (attempt ${nextRetry})`);
+        void serialized(guildId, async () => { await start(guildId, current); }).catch(console.error);
+      } else {
+        trackRetryCount.delete(guildId);
+        void serialized(guildId, async () => { await advance(guildId, "skip"); }).catch(console.error);
+      }
     });
     players.set(guildId, player);
   }
@@ -275,12 +308,36 @@ function scoreSoundCloudCandidate(
     fullTarget
       .replace(/[^\p{L}\p{N}\s]/gu, " ")
       .split(/\s+/)
-      .filter(Boolean),
+      .filter(t => t.length >= 2 && !safeIgnore.has(t)),
   );
+  const titleOnlyTokens = targetTitle
+    .toLowerCase()
+    .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(t => t.length >= 2 && !safeIgnore.has(t));
+
   const candTokens = candTitle
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .split(/\s+/)
     .filter(Boolean);
+  const candFull = `${candTitle} ${candUser}`;
+
+  // Strict Recall Check: at least 50% of meaningful title words MUST appear in the candidate!
+  if (titleOnlyTokens.length > 0) {
+    let matchedCount = 0;
+    for (const tok of titleOnlyTokens) {
+      if (candFull.includes(tok)) {
+        matchedCount++;
+      }
+    }
+    const recall = matchedCount / titleOnlyTokens.length;
+    if (recall < 0.5) {
+      penalty += 220; // Reject unrelated song immediately
+    } else if (recall < 0.8) {
+      penalty += (1 - recall) * 90;
+    }
+  }
 
   let extraWords = 0;
   for (const tok of candTokens) {
@@ -294,7 +351,8 @@ function scoreSoundCloudCandidate(
   // Reward candidates whose duration closely matches the official track duration
   if (targetDurationMs >= 60_000) {
     const diffSec = Math.abs(candidate.duration - targetDurationMs) / 1000;
-    penalty += diffSec * 1.5;
+    if (diffSec > 40) penalty += 110;
+    else penalty += diffSec * 1.5;
   }
 
   return penalty;
@@ -527,6 +585,23 @@ async function fetchSoundCloudFullStream(
 let cachedYtVisitorData = "";
 let cachedYtVisitorExpires = 0;
 
+function isTitleMatch(targetClean: string, candTitle?: string, candArtist?: string): boolean {
+  if (!candTitle) return false;
+  const ignore = new Set(["official", "mv", "video", "audio", "lyrics", "lyric", "ft", "feat", "the", "and", "x", "ost"]);
+  const targetTokens = targetClean
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(t => t.length >= 2 && !ignore.has(t));
+  if (targetTokens.length === 0) return true;
+  const candFull = `${candTitle} ${candArtist ?? ""}`.toLowerCase();
+  let matched = 0;
+  for (const tok of targetTokens) {
+    if (candFull.includes(tok)) matched++;
+  }
+  return matched / targetTokens.length >= 0.45;
+}
+
 async function fetchDirectYouTubePlayerStream(
   videoId: string,
   volumePercent: number,
@@ -536,120 +611,191 @@ async function fetchDirectYouTubePlayerStream(
   try {
     let visitorData = cachedYtVisitorData && Date.now() < cachedYtVisitorExpires ? cachedYtVisitorData : "";
     if (!visitorData) {
-      const embedHtml = await fetch(`https://www.youtube.com/embed/${videoId}`, {
-        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15" },
-        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
-      }).then(r => r.text());
-      visitorData = embedHtml.match(/"VISITOR_DATA":"([^"]+)"/)?.[1] ?? "";
-      if (visitorData) {
-        cachedYtVisitorData = visitorData;
-        cachedYtVisitorExpires = Date.now() + 1800_000;
+      try {
+        const embedHtml = await fetch(`https://www.youtube.com/embed/${videoId}`, {
+          headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15" },
+          signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
+        }).then(r => r.text());
+        visitorData = embedHtml.match(/"VISITOR_DATA":"([^"]+)"/)?.[1] ?? "";
+        if (visitorData) {
+          cachedYtVisitorData = visitorData;
+          cachedYtVisitorExpires = Date.now() + 1800_000;
+        }
+      } catch {}
+    }
+
+    // Multi-client Lavalink-style InnerTube resolver (ANDROID_VR -> VISIONOS -> IOS -> TVHTML5)
+    const innerTubeClients: Array<{ name: string; client: Record<string, unknown>; userAgent?: string }> = [
+      {
+        name: "ANDROID_VR",
+        userAgent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        client: {
+          clientName: "ANDROID_VR",
+          clientVersion: "1.60.19",
+          deviceMake: "Oculus",
+          deviceModel: "Quest 3",
+          osName: "Android",
+          osVersion: "12L",
+          androidSdkVersion: 32,
+          ...(visitorData ? { visitorData } : {}),
+          hl: "th",
+          gl: "TH",
+        },
+      },
+      {
+        name: "VISIONOS",
+        client: {
+          clientName: "VISIONOS",
+          clientVersion: "0.1",
+          deviceMake: "Apple",
+          deviceModel: "RealityDevice14,1",
+          osName: "visionOS",
+          osVersion: "1.0.21N307",
+          ...(visitorData ? { visitorData } : {}),
+          hl: "th",
+          gl: "TH",
+        },
+      },
+      {
+        name: "IOS",
+        userAgent: "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
+        client: {
+          clientName: "IOS",
+          clientVersion: "19.29.1",
+          deviceMake: "Apple",
+          deviceModel: "iPhone16,2",
+          osName: "iPhone",
+          osVersion: "17.5.1.21F90",
+          ...(visitorData ? { visitorData } : {}),
+          hl: "th",
+          gl: "TH",
+        },
+      },
+      {
+        name: "TV_EMBEDDED",
+        client: {
+          clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+          clientVersion: "2.0",
+          ...(visitorData ? { visitorData } : {}),
+          hl: "th",
+          gl: "TH",
+        },
+      },
+    ];
+
+    let chosenUrl = "";
+    let totalLen = 0;
+    let durationMs: number | undefined;
+    let isWebmOpus = false;
+    let matchedClientName = "";
+
+    for (const profile of innerTubeClients) {
+      if (signal.aborted) return null;
+      try {
+        const playerRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(profile.userAgent ? { "User-Agent": profile.userAgent } : {}),
+            ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
+          },
+          body: JSON.stringify({
+            videoId,
+            context: {
+              client: profile.client,
+              ...(profile.name === "TV_EMBEDDED"
+                ? { thirdParty: { embedUrl: "https://www.youtube.com/" } }
+                : {}),
+            },
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+          signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+        });
+        if (!playerRes.ok) continue;
+
+        const data = (await playerRes.json()) as {
+          playabilityStatus?: { status?: string };
+          videoDetails?: { lengthSeconds?: string; title?: string };
+          streamingData?: {
+            adaptiveFormats?: Array<{
+              itag?: number;
+              mimeType?: string;
+              url?: string;
+              contentLength?: string;
+            }>;
+          };
+        };
+
+        if (data.playabilityStatus?.status !== "OK") continue;
+        const audioFormats = (data.streamingData?.adaptiveFormats ?? []).filter(f => f.mimeType?.startsWith("audio/") && f.url);
+        const chosen =
+          audioFormats.find(f => f.mimeType?.includes("webm") && f.mimeType?.includes("opus")) ??
+          audioFormats[0];
+        if (!chosen?.url) continue;
+
+        const candLen = Number(chosen.contentLength ?? 0);
+        const firstEnd = candLen > 0 ? Math.min(131071, candLen - 1) : 131071;
+        const firstRes = await fetch(chosen.url, {
+          headers: { Range: `bytes=0-${firstEnd}` },
+          signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
+        });
+        if (!firstRes.ok && firstRes.status !== 206) continue;
+        const firstChunk = Buffer.from(await firstRes.arrayBuffer());
+        if (!firstChunk.length) continue;
+
+        chosenUrl = chosen.url;
+        totalLen = candLen;
+        durationMs = Number(data.videoDetails?.lengthSeconds ?? 0) * 1000 || undefined;
+        isWebmOpus = Boolean(chosen.mimeType?.includes("webm") && chosen.mimeType?.includes("opus"));
+        matchedClientName = profile.name;
+
+        if (isWebmOpus) {
+          const pass = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
+          pass.write(firstChunk);
+
+          void (async () => {
+            try {
+              let offset = firstChunk.length;
+              const chunkSize = 512 * 1024;
+              while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
+                const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
+                const r = await fetch(chosenUrl, {
+                  headers: { Range: `bytes=${offset}-${end}` },
+                  signal,
+                });
+                if (!r.ok && r.status !== 206) break;
+                const buf = Buffer.from(await r.arrayBuffer());
+                if (!buf.length) break;
+                offset += buf.length;
+                if (!pass.write(buf)) {
+                  await new Promise<void>(res => pass.once("drain", res));
+                }
+                if (totalLen === 0 && buf.length < chunkSize) break;
+              }
+            } catch {
+              // stream aborted or completed
+            } finally {
+              pass.end();
+            }
+          })();
+
+          console.log(`[bot] Playing 100% exact YouTube InnerTube (${matchedClientName}) WebmOpus stream for ${videoId}`);
+          return { stream: pass, inputType: StreamType.WebmOpus, durationMs };
+        }
+
+        const fullRes = await fetch(chosenUrl, { signal });
+        if (!fullRes.ok) continue;
+        const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+        console.log(`[bot] Playing 100% exact YouTube InnerTube (${matchedClientName}) M4A->OggOpus stream for ${videoId}`);
+        const oggStream = await transcodeBufferToOggOpus(fullBuf, volumePercent);
+        return { stream: oggStream, inputType: StreamType.OggOpus, durationMs };
+      } catch {
+        continue;
       }
     }
 
-    const playerRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
-      },
-      body: JSON.stringify({
-        videoId,
-        context: {
-          client: {
-            clientName: "VISIONOS",
-            clientVersion: "0.1",
-            deviceMake: "Apple",
-            deviceModel: "RealityDevice14,1",
-            osName: "visionOS",
-            osVersion: "1.0.21N307",
-            ...(visitorData ? { visitorData } : {}),
-            hl: "th",
-            gl: "TH",
-          },
-        },
-        contentCheckOk: true,
-        racyCheckOk: true,
-      }),
-      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500),
-    });
-    if (!playerRes.ok) return null;
-
-    const data = (await playerRes.json()) as {
-      playabilityStatus?: { status?: string };
-      videoDetails?: { lengthSeconds?: string; title?: string };
-      streamingData?: {
-        adaptiveFormats?: Array<{
-          itag?: number;
-          mimeType?: string;
-          url?: string;
-          contentLength?: string;
-        }>;
-      };
-    };
-
-    if (data.playabilityStatus?.status !== "OK") return null;
-    const audioFormats = (data.streamingData?.adaptiveFormats ?? []).filter(f => f.mimeType?.startsWith("audio/") && f.url);
-    const chosen =
-      audioFormats.find(f => f.mimeType?.includes("webm") && f.mimeType?.includes("opus")) ??
-      audioFormats[0];
-    if (!chosen?.url) return null;
-
-    const totalLen = Number(chosen.contentLength ?? 0);
-    const durationMs = Number(data.videoDetails?.lengthSeconds ?? 0) * 1000 || undefined;
-    const isWebmOpus = Boolean(chosen.mimeType?.includes("webm") && chosen.mimeType?.includes("opus"));
-
-    // Verify first chunk (0..131071) is reachable before committing
-    const firstEnd = totalLen > 0 ? Math.min(131071, totalLen - 1) : 131071;
-    const firstRes = await fetch(chosen.url, {
-      headers: { Range: `bytes=0-${firstEnd}` },
-      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
-    });
-    if (!firstRes.ok && firstRes.status !== 206) return null;
-    const firstChunk = Buffer.from(await firstRes.arrayBuffer());
-    if (!firstChunk.length) return null;
-
-    if (isWebmOpus) {
-      const pass = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
-      pass.write(firstChunk);
-
-      void (async () => {
-        try {
-          let offset = firstChunk.length;
-          const chunkSize = 512 * 1024;
-          while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
-            const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
-            const r = await fetch(chosen.url!, {
-              headers: { Range: `bytes=${offset}-${end}` },
-              signal,
-            });
-            if (!r.ok && r.status !== 206) break;
-            const buf = Buffer.from(await r.arrayBuffer());
-            if (!buf.length) break;
-            offset += buf.length;
-            if (!pass.write(buf)) {
-              await new Promise<void>(res => pass.once("drain", res));
-            }
-            if (totalLen === 0 && buf.length < chunkSize) break;
-          }
-        } catch {
-          // stream aborted or completed
-        } finally {
-          pass.end();
-        }
-      })();
-
-      console.log(`[bot] Playing 100% exact YouTube InnerTube (VISIONOS) WebmOpus stream for ${videoId}`);
-      return { stream: pass, inputType: StreamType.WebmOpus, durationMs };
-    }
-
-    // Non-webm audio (e.g. m4a): download full buffer and transcode via C libopus
-    const fullRes = await fetch(chosen.url, { signal });
-    if (!fullRes.ok) return null;
-    const fullBuf = Buffer.from(await fullRes.arrayBuffer());
-    console.log(`[bot] Playing 100% exact YouTube InnerTube (VISIONOS) M4A->OggOpus stream for ${videoId}`);
-    const oggStream = await transcodeBufferToOggOpus(fullBuf, volumePercent);
-    return { stream: oggStream, inputType: StreamType.OggOpus, durationMs };
+    return null;
   } catch {
     return null;
   }
@@ -685,21 +831,23 @@ async function fetchFallbackYouTubeStream(
     return fullStream;
   }
 
-  // 2. Fallback to iTunes/Deezer only if full song was not found on SoundCloud
+  // 2. Fallback to iTunes/Deezer ONLY if title accurately matches the requested song
   try {
     const url = new URL("https://itunes.apple.com/search");
     url.searchParams.set("term", cleanTitle);
     url.searchParams.set("entity", "song");
-    url.searchParams.set("limit", "1");
+    url.searchParams.set("limit", "5");
     const itunesRes = await fetch(url, { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000) });
     if (itunesRes.ok) {
-      const data = (await itunesRes.json()) as { results?: Array<{ previewUrl?: string; trackTimeMillis?: number }> };
-      const hit = data.results?.[0];
+      const data = (await itunesRes.json()) as {
+        results?: Array<{ previewUrl?: string; trackTimeMillis?: number; trackName?: string; artistName?: string }>;
+      };
+      const hit = (data.results ?? []).find(r => r.previewUrl && isTitleMatch(cleanTitle, r.trackName, r.artistName));
       if (hit?.previewUrl) {
         const audioRes = await fetch(hit.previewUrl, { signal });
         if (audioRes.ok) {
           const buf = Buffer.from(await audioRes.arrayBuffer());
-          console.log(`[bot] Playing pre-buffered iTunes OggOpus stream for "${cleanTitle}" (${buf.length} bytes)`);
+          console.log(`[bot] Playing verified iTunes OggOpus stream for "${hit.trackName}" (${buf.length} bytes)`);
           const oggStream = await transcodeBufferToOggOpus(buf, volumePercent);
           return {
             stream: oggStream,
@@ -714,17 +862,19 @@ async function fetchFallbackYouTubeStream(
   }
 
   try {
-    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(cleanTitle)}&limit=1`, {
+    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(cleanTitle)}&limit=5`, {
       signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
     });
     if (dzRes.ok) {
-      const data = (await dzRes.json()) as { data?: Array<{ preview?: string; duration?: number }> };
-      const hit = data.data?.[0];
+      const data = (await dzRes.json()) as {
+        data?: Array<{ preview?: string; duration?: number; title?: string; artist?: { name?: string } }>;
+      };
+      const hit = (data.data ?? []).find(r => r.preview && isTitleMatch(cleanTitle, r.title, r.artist?.name));
       if (hit?.preview) {
         const audioRes = await fetch(hit.preview, { signal });
         if (audioRes.ok) {
           const buf = Buffer.from(await audioRes.arrayBuffer());
-          console.log(`[bot] Playing pre-buffered Deezer OggOpus stream for "${cleanTitle}" (${buf.length} bytes)`);
+          console.log(`[bot] Playing verified Deezer OggOpus stream for "${hit.title}" (${buf.length} bytes)`);
           const oggStream = await transcodeBufferToOggOpus(buf, volumePercent);
           return {
             stream: oggStream,
@@ -1586,7 +1736,115 @@ async function handleInteraction(i: ChatInputCommandInteraction): Promise<void> 
     }
     return;
   }
+  if (name === "invite") {
+    const clientId = process.env.DISCORD_CLIENT_ID || client.user?.id || "1432284178879090750";
+    // Exact granular non-Admin permissions matching Lara✨ (View, Send, Threads, Embed, Attach, History, ExtEmojis, Connect, Speak, PrioritySpeaker, RequestToSpeak)
+    const granularPermissions = "279176400128";
+    const inviteUrl = `https://discord.com/oauth2/authorize?client_id=${clientId}&permissions=${granularPermissions}&scope=bot%20applications.commands`;
+    const webUrl = process.env.NEXTAUTH_URL || "https://nexamusic.duckdns.org";
+
+    const embed = new EmbedBuilder()
+      .setColor(0xb2ff5a)
+      .setTitle("🎧 เชิญบอท NEXA เข้าเซิร์ฟเวอร์ของคุณ")
+      .setDescription(
+        "เชิญ **NEXA Music & AI** ด้วยสิทธิ์ที่ปลอดภัยและจำเป็นต่อการเล่นเพลงเท่านั้น **(ไม่ขอสิทธิ์ผู้ดูแลระบบ / Administrator)**\n\n" +
+        "✅ ดูแชนแนล · ส่งข้อความ · ส่งข้อความในเธรด · ฝังลิงก์ · แนบไฟล์\n" +
+        "✅ อ่านประวัติข้อความ · ใช้อีโมจิภายนอก · เชื่อมต่อ · พูด · ผู้พูดลำดับสูง · ส่งคำขอพูด",
+      )
+      .setFooter({ text: "NEXA Studio • Safe Granular Permissions (279176400128)" });
+
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setLabel("➕ เชิญ NEXA เข้าเซิร์ฟเวอร์").setStyle(ButtonStyle.Link).setURL(inviteUrl),
+      new ButtonBuilder().setLabel("🌐 เปิดเว็บแดชบอร์ด").setStyle(ButtonStyle.Link).setURL(webUrl),
+    );
+    await i.reply({ embeds: [embed], components: [row] });
+    return;
+  }
   const q = queueFor(guildId);
+  if (name === "lyrics") {
+    const current = q.state.current;
+    if (!current) {
+      await i.reply({ content: "ยังไม่มีเพลงที่กำลังเล่นอยู่ในขณะนี้ครับ", flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await i.deferReply();
+    try {
+      const cleanedTitle = current.title
+        .replace(/\(.*?\)|\[.*?\]/g, " ")
+        .replace(/\|.*$/g, " ")
+        .replace(/\b(official\s*(music\s*)?video|mv|m\/v|lyrics?|audio|hd|4k|visualizer|feat\.?|ft\.?)\b/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(cleanedTitle)}`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) {
+        const list = (await res.json()) as Array<{ plainLyrics?: string; syncedLyrics?: string; trackName?: string; artistName?: string }>;
+        const hit = list.find(x => x.plainLyrics || x.syncedLyrics);
+        const rawLyrics = hit?.plainLyrics || (hit?.syncedLyrics ? hit.syncedLyrics.replace(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g, "").trim() : "");
+        if (rawLyrics) {
+          const embed = new EmbedBuilder()
+            .setColor(0xb2ff5a)
+            .setTitle(`🎤 เนื้อเพลง: ${current.title.slice(0, 200)}`)
+            .setDescription(rawLyrics.slice(0, 3900))
+            .setFooter({ text: `${current.artist} • เนื้อเพลงจาก LRCLIB` });
+          if (current.artwork) embed.setThumbnail(current.artwork);
+          await i.editReply({ embeds: [embed] });
+          return;
+        }
+      }
+      await i.editReply(`ไม่พบเนื้อเพลงสำหรับ **${current.title}** ครับ`);
+    } catch {
+      await i.editReply("ไม่สามารถดึงเนื้อเพลงได้ในขณะนี้ กรุณาลองใหม่อีกครั้งครับ");
+    }
+    return;
+  }
+  if (name === "247") {
+    if (stay247Guilds.has(guildId)) {
+      stay247Guilds.delete(guildId);
+      await i.reply("⚪ ปิดโหมด **24/7 Voice Stay** เรียบร้อยแล้วครับ");
+    } else {
+      stay247Guilds.add(guildId);
+      await i.reply("🟢 เปิดโหมด **24/7 Voice Stay** เรียบร้อย! บอท NEXA จะเฝ้าห้องเสียงและเชื่อมต่อกลับอัตโนมัติหากสัญญาณหลุดครับ");
+    }
+    return;
+  }
+  if (name === "skipto") {
+    const pos = i.options.getInteger("position", true);
+    if (pos < 1 || pos > q.state.upcoming.length) {
+      await i.reply({ content: `ไม่พบเพลงลำดับที่ ${pos} ในคิว (ตอนนี้มี ${q.state.upcoming.length} เพลง)`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await i.deferReply();
+    const skipped = q.state.upcoming.splice(0, pos - 1);
+    if (q.state.current) q.state.previous.unshift(q.state.current);
+    for (const s of skipped) q.state.previous.unshift(s);
+    if (q.state.previous.length > 30) q.state.previous.length = 30;
+    const targetTrack = q.state.upcoming.shift()!;
+    q.state.current = targetTrack;
+    q.state.startedAt = Date.now();
+    q.state.paused = false;
+    q.state.pausedAt = null;
+    await serialized(guildId, () => start(guildId, targetTrack));
+    await i.editReply(`⏭️ กระโดดข้ามไปเล่นเพลงลำดับที่ **${pos}**: **${targetTrack.title}**`);
+    return;
+  }
+  if (name === "move") {
+    const fromPos = i.options.getInteger("from", true);
+    const toPos = i.options.getInteger("to", true);
+    const len = q.state.upcoming.length;
+    if (fromPos < 1 || fromPos > len || toPos < 1 || toPos > len) {
+      await i.reply({ content: `ตำแหน่งต้องอยู่ระหว่าง 1 ถึง ${len} ครับ`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const [moved] = q.state.upcoming.splice(fromPos - 1, 1);
+    if (moved) {
+      q.state.upcoming.splice(toPos - 1, 0, moved);
+      await publish(guildId);
+      await i.reply(`🔀 ย้าย **${moved.title}** จากลำดับที่ #${fromPos} ไปยังลำดับที่ **#${toPos}** เรียบร้อยครับ`);
+    }
+    return;
+  }
   if (name === "status" || name === "queue" || name === "nowplaying") {
     if (name === "status") {
       await i.deferReply();

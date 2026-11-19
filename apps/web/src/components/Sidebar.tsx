@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef } from "react";
 import Link from "next/link";
-import { ArrowLeft, X } from "lucide-react";
+import { ArrowLeft, PlusCircle, X } from "lucide-react";
 import { adminNav, workspaceNav } from "./navigation";
 
 type Props = {
@@ -72,8 +72,27 @@ export default function Sidebar({ adminMode, tab, onNavigate, open, onClose, sig
             </button>
           ))}
         </nav>
-        {adminMode && (
+        {adminMode ? (
           <Link className="back-to-nexa" href="/dashboard"><ArrowLeft size={17} />Back to NEXA</Link>
+        ) : (
+          <a
+            className="nav-item"
+            href="https://discord.com/oauth2/authorize?client_id=1432284178879090750&permissions=279176400128&scope=bot%20applications.commands"
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              marginTop: "auto",
+              marginBottom: 12,
+              background: "rgba(178, 255, 90, 0.1)",
+              border: "1px solid rgba(178, 255, 90, 0.3)",
+              color: "#b2ff5a",
+              textDecoration: "none",
+              fontWeight: 700,
+            }}
+          >
+            <PlusCircle size={18} />
+            <span>เชิญบอท NEXA</span>
+          </a>
         )}
         <div className="sidebar-bottom">
           <span className={`connection-dot ${signedIn ? "connected" : ""}`} />
