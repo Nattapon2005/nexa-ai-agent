@@ -13,6 +13,27 @@ export type BrainProfileRecord = {
   notes: unknown[];
 };
 
+// Resilient in-memory fallback so the web app runs flawlessly even without an external MySQL cloud instance
+const memoryBrainProfile: BrainProfileRecord = {
+  id: DEFAULT_PROFILE_ID,
+  callerTitle: "บอส",
+  favoriteTracks: [],
+  favoriteGenres: [],
+  customTriggers: [],
+  facts: [],
+  notes: [],
+};
+
+const memoryInteractionLogs: Array<{
+  id: string;
+  query: string;
+  response: string;
+  intentType: string;
+  source: string;
+  latencyMs: number;
+  createdAt: string;
+}> = [];
+
 export function parseJsonArr<T>(val: unknown): T[] {
   if (Array.isArray(val)) return val as T[];
   if (typeof val === "string") {
@@ -27,79 +48,84 @@ export function parseJsonArr<T>(val: unknown): T[] {
 }
 
 export async function getOrCreateBrainProfile(): Promise<BrainProfileRecord> {
-  const hasTyped = Boolean((db as unknown as { aIBrainProfile?: unknown }).aIBrainProfile);
-  if (hasTyped) {
-    const existing = await db.aIBrainProfile.findUnique({ where: { id: DEFAULT_PROFILE_ID } });
-    if (existing) {
+  try {
+    const hasTyped = Boolean((db as unknown as { aIBrainProfile?: unknown }).aIBrainProfile);
+    if (hasTyped) {
+      const existing = await db.aIBrainProfile.findUnique({ where: { id: DEFAULT_PROFILE_ID } });
+      if (existing) {
+        return {
+          id: existing.id,
+          callerTitle: existing.callerTitle,
+          favoriteTracks: parseJsonArr(existing.favoriteTracks),
+          favoriteGenres: parseJsonArr<string>(existing.favoriteGenres),
+          customTriggers: parseJsonArr(existing.customTriggers),
+          facts: parseJsonArr<string>(existing.facts),
+          notes: parseJsonArr(existing.notes),
+        };
+      }
+      const created = await db.aIBrainProfile.create({
+        data: {
+          id: DEFAULT_PROFILE_ID,
+          callerTitle: "บอส",
+          favoriteTracks: [],
+          favoriteGenres: [],
+          customTriggers: [],
+          facts: [],
+          notes: [],
+        },
+      });
       return {
-        id: existing.id,
-        callerTitle: existing.callerTitle,
-        favoriteTracks: parseJsonArr(existing.favoriteTracks),
-        favoriteGenres: parseJsonArr<string>(existing.favoriteGenres),
-        customTriggers: parseJsonArr(existing.customTriggers),
-        facts: parseJsonArr<string>(existing.facts),
-        notes: parseJsonArr(existing.notes),
-      };
-    }
-    const created = await db.aIBrainProfile.create({
-      data: {
-        id: DEFAULT_PROFILE_ID,
-        callerTitle: "บอส",
+        id: created.id,
+        callerTitle: created.callerTitle,
         favoriteTracks: [],
         favoriteGenres: [],
         customTriggers: [],
         facts: [],
         notes: [],
-      },
-    });
+      };
+    }
+
+    const rows = (await db.$queryRawUnsafe(
+      "SELECT id, callerTitle, favoriteTracks, favoriteGenres, customTriggers, facts, notes FROM AIBrainProfile WHERE id = ? LIMIT 1",
+      DEFAULT_PROFILE_ID,
+    )) as Array<Record<string, unknown>>;
+
+    if (rows[0]) {
+      const r = rows[0];
+      return {
+        id: String(r.id ?? DEFAULT_PROFILE_ID),
+        callerTitle: String(r.callerTitle ?? "บอส"),
+        favoriteTracks: parseJsonArr(r.favoriteTracks),
+        favoriteGenres: parseJsonArr<string>(r.favoriteGenres),
+        customTriggers: parseJsonArr(r.customTriggers),
+        facts: parseJsonArr<string>(r.facts),
+        notes: parseJsonArr(r.notes),
+      };
+    }
+
+    await db.$executeRawUnsafe(
+      "INSERT IGNORE INTO AIBrainProfile (id, callerTitle, favoriteTracks, favoriteGenres, customTriggers, facts, notes, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3))",
+      DEFAULT_PROFILE_ID,
+      "บอส",
+      "[]",
+      "[]",
+      "[]",
+      "[]",
+      "[]",
+    );
     return {
-      id: created.id,
-      callerTitle: created.callerTitle,
+      id: DEFAULT_PROFILE_ID,
+      callerTitle: "บอส",
       favoriteTracks: [],
       favoriteGenres: [],
       customTriggers: [],
       facts: [],
       notes: [],
     };
+  } catch {
+    // Database server offline or unreachable (e.g. running on Cloud without external MySQL)
+    return { ...memoryBrainProfile };
   }
-
-  const rows = (await db.$queryRawUnsafe(
-    "SELECT id, callerTitle, favoriteTracks, favoriteGenres, customTriggers, facts, notes FROM AIBrainProfile WHERE id = ? LIMIT 1",
-    DEFAULT_PROFILE_ID,
-  )) as Array<Record<string, unknown>>;
-
-  if (rows[0]) {
-    const r = rows[0];
-    return {
-      id: String(r.id ?? DEFAULT_PROFILE_ID),
-      callerTitle: String(r.callerTitle ?? "บอส"),
-      favoriteTracks: parseJsonArr(r.favoriteTracks),
-      favoriteGenres: parseJsonArr<string>(r.favoriteGenres),
-      customTriggers: parseJsonArr(r.customTriggers),
-      facts: parseJsonArr<string>(r.facts),
-      notes: parseJsonArr(r.notes),
-    };
-  }
-
-  await db.$executeRawUnsafe(
-    "INSERT IGNORE INTO AIBrainProfile (id, callerTitle, favoriteTracks, favoriteGenres, customTriggers, facts, notes, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3))",
-    DEFAULT_PROFILE_ID,
-    "บอส",
-    "[]",
-    "[]",
-    "[]",
-    "[]",
-    "[]",
-  );
-  return {
-    id: DEFAULT_PROFILE_ID,
-    callerTitle: "บอส",
-    favoriteTracks: [],
-    favoriteGenres: [],
-    customTriggers: [],
-    facts: [],
-    notes: [],
-  };
 }
 
 export async function updateBrainProfile(patch: Partial<BrainProfileRecord>): Promise<BrainProfileRecord> {
@@ -114,30 +140,41 @@ export async function updateBrainProfile(patch: Partial<BrainProfileRecord>): Pr
     notes: patch.notes ?? cur.notes,
   };
 
-  const hasTyped = Boolean((db as unknown as { aIBrainProfile?: unknown }).aIBrainProfile);
-  if (hasTyped) {
-    await db.aIBrainProfile.update({
-      where: { id: DEFAULT_PROFILE_ID },
-      data: {
-        callerTitle: next.callerTitle,
-        favoriteTracks: next.favoriteTracks as object,
-        favoriteGenres: next.favoriteGenres as object,
-        customTriggers: next.customTriggers as object,
-        facts: next.facts as object,
-        notes: next.notes as object,
-      },
-    });
-  } else {
-    await db.$executeRawUnsafe(
-      "UPDATE AIBrainProfile SET callerTitle = ?, favoriteTracks = ?, favoriteGenres = ?, customTriggers = ?, facts = ?, notes = ?, updatedAt = NOW(3) WHERE id = ?",
-      next.callerTitle,
-      JSON.stringify(next.favoriteTracks),
-      JSON.stringify(next.favoriteGenres),
-      JSON.stringify(next.customTriggers),
-      JSON.stringify(next.facts),
-      JSON.stringify(next.notes),
-      DEFAULT_PROFILE_ID,
-    );
+  memoryBrainProfile.callerTitle = next.callerTitle;
+  memoryBrainProfile.favoriteTracks = next.favoriteTracks;
+  memoryBrainProfile.favoriteGenres = next.favoriteGenres;
+  memoryBrainProfile.customTriggers = next.customTriggers;
+  memoryBrainProfile.facts = next.facts;
+  memoryBrainProfile.notes = next.notes;
+
+  try {
+    const hasTyped = Boolean((db as unknown as { aIBrainProfile?: unknown }).aIBrainProfile);
+    if (hasTyped) {
+      await db.aIBrainProfile.update({
+        where: { id: DEFAULT_PROFILE_ID },
+        data: {
+          callerTitle: next.callerTitle,
+          favoriteTracks: next.favoriteTracks as object,
+          favoriteGenres: next.favoriteGenres as object,
+          customTriggers: next.customTriggers as object,
+          facts: next.facts as object,
+          notes: next.notes as object,
+        },
+      });
+    } else {
+      await db.$executeRawUnsafe(
+        "UPDATE AIBrainProfile SET callerTitle = ?, favoriteTracks = ?, favoriteGenres = ?, customTriggers = ?, facts = ?, notes = ?, updatedAt = NOW(3) WHERE id = ?",
+        next.callerTitle,
+        JSON.stringify(next.favoriteTracks),
+        JSON.stringify(next.favoriteGenres),
+        JSON.stringify(next.customTriggers),
+        JSON.stringify(next.facts),
+        JSON.stringify(next.notes),
+        DEFAULT_PROFILE_ID,
+      );
+    }
+  } catch {
+    // Graceful in-memory update
   }
   return next;
 }
@@ -149,45 +186,71 @@ export async function recordInteractionLog(entry: {
   source?: string;
   latencyMs?: number;
 }) {
-  const hasTyped = Boolean((db as unknown as { aIInteractionLog?: unknown }).aIInteractionLog);
-  if (hasTyped) {
-    await db.aIInteractionLog.create({
-      data: {
-        profileId: DEFAULT_PROFILE_ID,
-        query: entry.query.slice(0, 2000),
-        response: entry.response.slice(0, 2000),
-        intentType: entry.intentType,
-        source: entry.source ?? "direct",
-        latencyMs: entry.latencyMs ?? 0,
-      },
-    });
-  } else {
-    await db.$executeRawUnsafe(
-      "INSERT INTO AIInteractionLog (id, profileId, query, response, intentType, source, latencyMs, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3))",
-      crypto.randomUUID(),
-      DEFAULT_PROFILE_ID,
-      entry.query.slice(0, 2000),
-      entry.response.slice(0, 2000),
-      entry.intentType,
-      entry.source ?? "direct",
-      entry.latencyMs ?? 0,
-    );
+  const newLog = {
+    id: crypto.randomUUID(),
+    query: entry.query.slice(0, 2000),
+    response: entry.response.slice(0, 2000),
+    intentType: entry.intentType,
+    source: entry.source ?? "direct",
+    latencyMs: entry.latencyMs ?? 0,
+    createdAt: new Date().toISOString(),
+  };
+
+  memoryInteractionLogs.unshift(newLog);
+  if (memoryInteractionLogs.length > 100) memoryInteractionLogs.length = 100;
+
+  try {
+    const hasTyped = Boolean((db as unknown as { aIInteractionLog?: unknown }).aIInteractionLog);
+    if (hasTyped) {
+      await db.aIInteractionLog.create({
+        data: {
+          profileId: DEFAULT_PROFILE_ID,
+          query: newLog.query,
+          response: newLog.response,
+          intentType: newLog.intentType,
+          source: newLog.source,
+          latencyMs: newLog.latencyMs,
+        },
+      });
+    } else {
+      await db.$executeRawUnsafe(
+        "INSERT INTO AIInteractionLog (id, profileId, query, response, intentType, source, latencyMs, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3))",
+        newLog.id,
+        DEFAULT_PROFILE_ID,
+        newLog.query,
+        newLog.response,
+        newLog.intentType,
+        newLog.source,
+        newLog.latencyMs,
+      );
+    }
+  } catch {
+    // Ignore database write failures when offline
   }
 }
 
 export async function computeBrainAnalytics() {
   const profile = await getOrCreateBrainProfile();
-  const hasTyped = Boolean((db as unknown as { aIInteractionLog?: unknown }).aIInteractionLog);
-  const logs = hasTyped
-    ? await db.aIInteractionLog.findMany({
+  let logs: Array<{ intentType: string; latencyMs: number }> = [];
+
+  try {
+    const hasTyped = Boolean((db as unknown as { aIInteractionLog?: unknown }).aIInteractionLog);
+    if (hasTyped) {
+      const dbLogs = await db.aIInteractionLog.findMany({
         where: { profileId: DEFAULT_PROFILE_ID },
         orderBy: { createdAt: "desc" },
         take: 100,
-      })
-    : ((await db.$queryRawUnsafe(
-        "SELECT id, intentType, latencyMs, source, createdAt FROM AIInteractionLog WHERE profileId = ? ORDER BY createdAt DESC LIMIT 100",
+      });
+      logs = dbLogs.map(l => ({ intentType: l.intentType, latencyMs: l.latencyMs }));
+    } else {
+      logs = (await db.$queryRawUnsafe(
+        "SELECT intentType, latencyMs FROM AIInteractionLog WHERE profileId = ? ORDER BY createdAt DESC LIMIT 100",
         DEFAULT_PROFILE_ID,
-      )) as Array<{ intentType: string; latencyMs: number }>);
+      )) as Array<{ intentType: string; latencyMs: number }>;
+    }
+  } catch {
+    logs = memoryInteractionLogs.map(l => ({ intentType: l.intentType, latencyMs: l.latencyMs }));
+  }
 
   const totalInteractions = logs.length;
   const latencies = logs.map(l => Number(l.latencyMs ?? 0)).filter(ms => ms > 0);
