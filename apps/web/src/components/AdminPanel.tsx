@@ -3,12 +3,23 @@ import { useCallback, useEffect, useState } from "react";
 
 type Member = { id: string; name: string; nickname: string | null; bot: boolean; joinedAt: string };
 type Overview = { members: Member[]; total: number | null; online: number | null; activity: { date: string; count: number }[]; next: string | null };
+type RegisteredWebUser = {
+  id: string;
+  name: string;
+  avatar: string | null;
+  firstLoginAt: number;
+  lastLoginAt: number;
+  loginCount: number;
+};
+
 type NodeMetrics = {
   redisOk: boolean;
   activeVoiceRooms: number;
   playingRooms: number;
   totalQueuedTracks: number;
   onlineWebUsers: number;
+  registeredUsersCount?: number;
+  registeredUsers?: RegisteredWebUser[];
   memoryMb: number;
   heapUsedMb: number;
   uptimeSec: number;
@@ -135,6 +146,55 @@ export default function AdminPanel({ guildId, view = "overview" }: { guildId: st
                   <small>Heap {metrics.heapUsedMb} MB · Up {formatUptime(metrics.uptimeSec)}</small>
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* Registered Web Login Users Table (Owner Only) */}
+          {metrics && (
+            <div className="analytics-card" style={{ marginBottom: 18 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+                <div>
+                  <span className="section-kicker" style={{ color: "#38bdf8" }}>WEB LOGIN REGISTRY</span>
+                  <h3 style={{ margin: "4px 0 0" }}>
+                    สมาชิกที่เคยล็อกอินเข้าเว็บ NEXA ({metrics.registeredUsersCount ?? 0} บัญชี)
+                  </h3>
+                </div>
+              </div>
+              {metrics.registeredUsers && metrics.registeredUsers.length > 0 ? (
+                <div className="members-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>ผู้ใช้งาน</th>
+                        <th>Discord ID</th>
+                        <th>จำนวนครั้งที่เข้า</th>
+                        <th>ล็อกอินล่าสุด</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {metrics.registeredUsers.map(u => (
+                        <tr key={u.id}>
+                          <td style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                            {u.avatar ? (
+                              <img src={u.avatar} alt="" style={{ width: 28, height: 28, borderRadius: "50%", objectFit: "cover" }} />
+                            ) : (
+                              <span style={{ width: 28, height: 28, borderRadius: "50%", background: "#b2ff5a", color: "#081204", display: "inline-grid", placeItems: "center", fontWeight: 700, fontSize: 12 }}>
+                                {u.name.slice(0, 1).toUpperCase()}
+                              </span>
+                            )}
+                            <strong>{u.name}</strong>
+                          </td>
+                          <td><code>{u.id}</code></td>
+                          <td>{u.loginCount} ครั้ง</td>
+                          <td>{new Date(u.lastLoginAt).toLocaleString("th-TH")}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="muted" style={{ margin: 0 }}>ยังไม่มีประวัติผู้ล็อกอินใหม่ (ระบบจะเริ่มบันทึกอัตโนมัติทันทีเมื่อมีการเข้าสู่ระบบครั้งถัดไป)</p>
+              )}
             </div>
           )}
 

@@ -3,6 +3,7 @@ import { db } from "@nexa/database";
 import { auth } from "@/lib/auth";
 import { isValidOrigin } from "@/lib/origin";
 import { redis } from "@/lib/redis";
+import { deleteRegisteredWebUser } from "@/lib/user-registry";
 
 export const dynamic = "force-dynamic";
 
@@ -22,9 +23,12 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ error: "กรุณาเข้าสู่ระบบก่อนดำเนินการลบข้อมูล" }, { status: 401 });
   }
 
-  // 1. Remove live presence entry from Redis immediately
+  // 1. Remove live presence & login registry entries from Redis immediately
   try {
-    await redis.hdel("nexa:presence:users", discordUserId);
+    await Promise.all([
+      redis.hdel("nexa:presence:users", discordUserId),
+      deleteRegisteredWebUser(discordUserId),
+    ]);
   } catch {
     // ignore if Redis is temporarily unavailable
   }
@@ -50,3 +54,4 @@ export async function DELETE(request: Request) {
     message: "ลบข้อมูลส่วนบุคคล ประวัติการสนทนา AI และสถานะออนไลน์ของคุณออกจากระบบ NEXA เรียบร้อยแล้วตามสิทธิ พ.ร.บ. คุ้มครองข้อมูลส่วนบุคคล (PDPA)",
   });
 }
+

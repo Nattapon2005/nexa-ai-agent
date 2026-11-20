@@ -1,6 +1,7 @@
 import type { NextAuthOptions } from "next-auth";
 import DiscordProvider from "next-auth/providers/discord";
 import { getServerSession } from "next-auth";
+import { recordWebUserLogin } from "@/lib/user-registry";
 
 export const authOptions: NextAuthOptions = {
   providers: [DiscordProvider({
@@ -24,7 +25,20 @@ export const authOptions: NextAuthOptions = {
     }
   },
   callbacks: {
-    async jwt({token,account}) { if (account?.access_token) token.discordAccessToken = account.access_token; return token; },
+    async jwt({ token, account, user }) {
+      if (account?.access_token) {
+        token.discordAccessToken = account.access_token;
+        const uid = token.sub || user?.id;
+        if (uid) {
+          void recordWebUserLogin({
+            id: uid,
+            name: user?.name || token.name || "Discord User",
+            avatar: user?.image || token.picture || null,
+          }).catch(() => undefined);
+        }
+      }
+      return token;
+    },
     async session({session,token}) { const extended = session as typeof session & { discordAccessToken?: string; discordUserId?: string }; extended.discordAccessToken = token.discordAccessToken as string | undefined; extended.discordUserId = token.sub; return session; }
   }
 };

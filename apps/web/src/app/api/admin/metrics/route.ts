@@ -3,6 +3,7 @@ import type { PlayerState } from "@nexa/shared";
 import { auth } from "@/lib/auth";
 import { isSystemAdminId } from "@/lib/owner";
 import { redis } from "@/lib/redis";
+import { listRegisteredWebUsers } from "@/lib/user-registry";
 
 export const dynamic = "force-dynamic";
 
@@ -53,6 +54,7 @@ export async function GET() {
     redisOk = false;
   }
 
+  const registeredUsers = await listRegisteredWebUsers();
   const mem = process.memoryUsage();
   return NextResponse.json({
     ok: true,
@@ -61,6 +63,8 @@ export async function GET() {
     playingRooms,
     totalQueuedTracks,
     onlineWebUsers,
+    registeredUsersCount: registeredUsers.length,
+    registeredUsers,
     memoryMb: Math.round(mem.rss / 1024 / 1024),
     heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
     uptimeSec: Math.round(process.uptime()),
