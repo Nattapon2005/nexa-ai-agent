@@ -33,7 +33,18 @@ export function getOwnerDiscordId(): string {
     }
   } catch {}
 
-  return "";
+  return "853481537404141608";
+}
+
+export function isSystemAdminId(discordUserId?: string | null): boolean {
+  if (!discordUserId) return false;
+  const ownerId = getOwnerDiscordId();
+  if (ownerId && discordUserId === ownerId) return true;
+  const extraAdmins = (process.env.ADMIN_DISCORD_IDS ?? "")
+    .split(",")
+    .map(s => s.trim())
+    .filter(Boolean);
+  return extraAdmins.includes(discordUserId);
 }
 
 export function isLocalHostRequest(request?: Request): boolean {

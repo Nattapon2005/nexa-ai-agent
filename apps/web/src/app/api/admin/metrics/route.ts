@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { PlayerState } from "@nexa/shared";
-import { auth, managedGuilds } from "@/lib/auth";
+import { auth } from "@/lib/auth";
+import { isSystemAdminId } from "@/lib/owner";
 import { redis } from "@/lib/redis";
 
 export const dynamic = "force-dynamic";
@@ -11,10 +12,7 @@ export async function GET() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const ownerId = process.env.OWNER_DISCORD_ID?.trim() || "853481537404141608";
-  const isOwner = session.discordUserId === ownerId;
-  const adminGuilds = isOwner ? [] : await managedGuilds(session);
-  if (!isOwner && adminGuilds.length === 0) {
+  if (!isSystemAdminId(session.discordUserId)) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
@@ -69,3 +67,4 @@ export async function GET() {
     timestamp: new Date().toISOString(),
   });
 }
+

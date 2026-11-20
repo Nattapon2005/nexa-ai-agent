@@ -178,6 +178,7 @@ type DashboardProps = {
   avatar: string | null;
   email?: string | null;
   discordUserId?: string | null;
+  isSystemAdmin?: boolean;
   initialTab?: string;
   adminMode?: boolean;
   initialGuilds?: Guild[];
@@ -189,6 +190,7 @@ export default function Dashboard({
   avatar,
   email = null,
   discordUserId = null,
+  isSystemAdmin = false,
   initialTab = "Dashboard",
   adminMode = false,
   initialGuilds = [],
@@ -553,7 +555,8 @@ export default function Dashboard({
 
   const selected = guilds.find(guild => guild.id === guildId);
   const isAdmin = !!selected?.isAdmin;
-  const canAdmin = guilds.some(guild => guild.isAdmin);
+  // Only System Owner / explicit Admins see the Admin Console menu (never regular users)
+  const canAdmin = isSystemAdmin;
   const visibleNav = adminMode ? adminNav : workspaceNav;
   const current = state?.current;
   const elapsed = current && state?.startedAt != null
