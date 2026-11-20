@@ -2202,7 +2202,8 @@ export async function askAI(
       : "https://api.openai.com/v1";
     const base = (process.env.AI_BASE_URL ?? defaultBase).replace(/\/$/, "");
     const defaultModel = isGemini ? "gemini-1.5-flash" : "gpt-4o-mini";
-    const model = process.env.AI_MODEL ?? defaultModel;
+    const rawModel = (process.env.AI_MODEL || defaultModel).trim();
+    const model = isGemini ? rawModel.toLowerCase().replace(/\s+/g, "-") : rawModel;
 
     try {
       const response = await fetch(`${base}/chat/completions`, {
