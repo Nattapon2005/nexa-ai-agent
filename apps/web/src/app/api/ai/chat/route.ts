@@ -16,6 +16,7 @@ import {
 } from "@/lib/desktop-agent";
 import { resolveCallerAuth } from "@/lib/owner";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { consumeAiQuota } from "@/lib/ai-quota";
 import {
   generateExecutiveSecretaryBriefing,
   inspectFullSystemHealth,
@@ -99,6 +100,19 @@ export async function POST(request: Request) {
           "X-RateLimit-Remaining": String(rateLimit.remaining),
         },
       },
+    );
+  }
+
+  // Daily Per-User AI Quota Protection (prevents API cost overrun)
+  const quota = await consumeAiQuota(rateLimitKey, isOwner, Boolean(callerAuth.discordUserId));
+  if (!quota.allowed) {
+    return NextResponse.json(
+      {
+        error: "Daily Quota Exceeded",
+        message: `คุณใช้โควตาผู้ช่วย AI ครบ ${quota.limit} ครั้งสำหรับวันนี้แล้วครับ (รีเซ็ตอัตโนมัติในวันพรุ่งนี้)`,
+        quota,
+      },
+      { status: 429 },
     );
   }
 

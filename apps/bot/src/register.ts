@@ -18,6 +18,13 @@ export const slashCommandsJson = [
   new SlashCommandBuilder().setName("247").setDescription("เปิด/ปิดโหมดให้บอท NEXA เฝ้าห้องเสียงตลอด 24/7"),
   new SlashCommandBuilder().setName("fairqueue").setDescription("เปิด/ปิดโหมดคิวยุติธรรม (Round-Robin สลับเพลงของแต่ละคนไม่ให้คนเดียวแย่งคิว)"),
   new SlashCommandBuilder().setName("voteskip").setDescription("โหวตข้ามเพลงปัจจุบันเมื่อมีคนฟังหลายคนในห้องเสียง"),
+  new SlashCommandBuilder()
+    .setName("playlist")
+    .setDescription("บันทึก โหลด หรือจัดการเพลย์ลิสต์ส่วนตัวและของเซิร์ฟเวอร์")
+    .addSubcommand(s => s.setName("save").setDescription("บันทึกคิวเพลงปัจจุบันเป็นเพลย์ลิสต์").addStringOption(o => o.setName("name").setDescription("ชื่อเพลย์ลิสต์").setRequired(true)))
+    .addSubcommand(s => s.setName("load").setDescription("โหลดเพลย์ลิสต์ที่บันทึกไว้เข้าคิว").addStringOption(o => o.setName("name").setDescription("ชื่อเพลย์ลิสต์").setRequired(true)))
+    .addSubcommand(s => s.setName("list").setDescription("ดูรายชื่อเพลย์ลิสต์ทั้งหมดที่บันทึกไว้"))
+    .addSubcommand(s => s.setName("delete").setDescription("ลบเพลย์ลิสต์ที่บันทึกไว้").addStringOption(o => o.setName("name").setDescription("ชื่อเพลย์ลิสต์").setRequired(true))),
   new SlashCommandBuilder().setName("invite").setDescription("รับลิงก์เชิญบอท NEXA เข้าเซิร์ฟเวอร์ (สิทธิ์ปลอดภัย ไม่ขอผู้ดูแลระบบ)"),
   new SlashCommandBuilder().setName("ai").setDescription("พูดคุยกับ J.A.R.V.I.S. / NEXA AI เหมือน ChatGPT").addStringOption(x => x.setName("question").setDescription("พิมพ์ข้อความหรือคำสั่งของคุณ").setRequired(true)),
   new SlashCommandBuilder().setName("jarvis").setDescription("เปิดแผงควบคุม J.A.R.V.I.S. (เช็คคนออนไลน์, รับยศ, ซ่อมระบบ, สถานะเซิร์ฟเวอร์)"),

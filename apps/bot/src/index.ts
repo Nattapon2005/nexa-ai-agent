@@ -1985,6 +1985,108 @@ async function handleInteraction(i: ChatInputCommandInteraction): Promise<void> 
     );
     return;
   }
+  if (name === "playlist") {
+    const sub = i.options.getSubcommand();
+    const key = `nexa:playlists:guild:${guildId}`;
+    type BotSavedPlaylist = { id: string; name: string; scope: "server"; ownerId: string; ownerName: string; guildId: string; tracks: Track[]; createdAt: number };
+    const readLists = async (): Promise<BotSavedPlaylist[]> => {
+      try {
+        const raw = await redis.get(key);
+        if (raw) {
+          const parsed = JSON.parse(raw) as BotSavedPlaylist[];
+          if (Array.isArray(parsed)) return parsed;
+        }
+      } catch {}
+      return [];
+    };
+
+    if (sub === "list") {
+      const lists = await readLists();
+      if (!lists.length) {
+        await i.reply({ content: "ยังไม่มีเพลย์ลิสต์ที่บันทึกไว้ในเซิร์ฟเวอร์นี้ครับ (ใช้ `/playlist save` เพื่อบันทึกคิวปัจจุบัน)", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const lines = lists.map((p, idx) => `${idx + 1}. **${p.name}** (${p.tracks.length} เพลง — โดย ${p.ownerName})`).join("\n");
+      await i.reply(`🎵 **เพลย์ลิสต์ของเซิร์ฟเวอร์ (${lists.length})**\n${lines}`);
+      return;
+    }
+
+    const plName = i.options.getString("name", true).trim();
+    if (sub === "save") {
+      const tracksToSave: Track[] = [
+        ...(q.state.current ? [q.state.current] : []),
+        ...q.state.upcoming,
+      ].slice(0, 100);
+      if (!tracksToSave.length) {
+        await i.reply({ content: "ยังไม่มีเพลงในคิวให้บันทึกครับ", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const lists = await readLists();
+      const filtered = lists.filter(p => p.name.toLowerCase() !== plName.toLowerCase());
+      const entry: BotSavedPlaylist = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: plName,
+        scope: "server",
+        ownerId: i.user.id,
+        ownerName: i.user.username,
+        guildId,
+        tracks: tracksToSave,
+        createdAt: Date.now(),
+      };
+      await redis.set(key, JSON.stringify([entry, ...filtered].slice(0, 25)));
+      await i.reply(`💾 บันทึกเพลย์ลิสต์ **${plName}** (${tracksToSave.length} เพลง) เรียบร้อยแล้ว! (ซิงก์กับหน้าเว็บอัตโนมัติ)`);
+      return;
+    }
+
+    if (sub === "delete") {
+      const lists = await readLists();
+      const next = lists.filter(p => p.name.toLowerCase() !== plName.toLowerCase());
+      if (next.length === lists.length) {
+        await i.reply({ content: `ไม่พบเพลย์ลิสต์ชื่อ **${plName}** ครับ`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await redis.set(key, JSON.stringify(next));
+      await i.reply(`🗑️ ลบเพลย์ลิสต์ **${plName}** เรียบร้อยแล้วครับ`);
+      return;
+    }
+
+    if (sub === "load") {
+      const member = await i.guild?.members.fetch(i.user.id).catch(() => null);
+      const vc = member?.voice.channel;
+      if (!vc) {
+        await i.reply({ content: "กรุณาเข้าห้องเสียงก่อนโหลดเพลย์ลิสต์ครับ", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const lists = await readLists();
+      const found = lists.find(p => p.name.toLowerCase() === plName.toLowerCase());
+      if (!found || !found.tracks.length) {
+        await i.reply({ content: `ไม่พบเพลย์ลิสต์ชื่อ **${plName}** ครับ`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await i.deferReply();
+      connect(guildId, vc.id);
+      q.state.voiceChannelId = vc.id;
+      const [first, ...rest] = found.tracks;
+      for (const t of rest) {
+        q.add({ ...t, requestedBy: i.user.id, requestedByName: member?.displayName || i.user.username });
+      }
+      if (first) {
+        const firstTrack = { ...first, requestedBy: i.user.id, requestedByName: member?.displayName || i.user.username };
+        if (!q.state.current) {
+          q.state.current = firstTrack;
+          q.state.paused = false;
+          q.state.startedAt = null;
+          await publish(guildId);
+          await serialized(guildId, () => start(guildId, firstTrack));
+        } else {
+          q.add(firstTrack);
+          await publish(guildId);
+        }
+      }
+      await i.editReply(`▶️ โหลดเพลย์ลิสต์ **${found.name}** (${found.tracks.length} เพลง) เข้าคิวเรียบร้อยแล้วครับ!`);
+      return;
+    }
+  }
   if (name === "skipto") {
     const pos = i.options.getInteger("position", true);
     if (pos < 1 || pos > q.state.upcoming.length) {
