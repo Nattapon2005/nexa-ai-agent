@@ -56,6 +56,25 @@ function releaseWaiter(conn: ReturnType<typeof redis.duplicate>) {
   }
 }
 
+const userBuckets = new Map<string, number[]>();
+const guildBuckets = new Map<string, number[]>();
+
+function isRateLimited(map: Map<string, number[]>, key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const timestamps = (map.get(key) ?? []).filter(ts => now - ts < windowMs);
+  if (timestamps.length >= maxRequests) {
+    map.set(key, timestamps);
+    return true;
+  }
+  timestamps.push(now);
+  map.set(key, timestamps);
+  if (map.size > 1000) {
+    const firstKey = map.keys().next().value;
+    if (firstKey) map.delete(firstKey);
+  }
+  return false;
+}
+
 export async function POST(request: Request, {params}:{params:Promise<{guildId:string}>}) {
   const {guildId} = await params;
   const session = await auth();
@@ -65,8 +84,15 @@ export async function POST(request: Request, {params}:{params:Promise<{guildId:s
   const parsed = bodySchema.safeParse(await request.json().catch(()=>null));
   if (!parsed.success) return NextResponse.json({error:"Invalid command"},{status:400});
   if (parsed.data.action === "play" && !parsed.data.track) return NextResponse.json({error:"Track required"},{status:400});
+
+  const userId = (session as typeof session & {discordUserId?:string}).discordUserId ?? "web";
+  const userMax = parsed.data.action === "volume" ? 25 : 12;
+  if (isRateLimited(userBuckets, `${guildId}:${userId}`, userMax, 10_000) || isRateLimited(guildBuckets, guildId, 35, 10_000)) {
+    return NextResponse.json({error:"คำสั่งถี่เกินไป กรุณารอสักครู่แล้วลองใหม่อีกครั้ง"},{status:429});
+  }
+
   const requestId = randomUUID();
-  const command = {...parsed.data,requestId,guildId,userId:(session as typeof session & {discordUserId?:string}).discordUserId ?? "web"};
+  const command = {...parsed.data,requestId,guildId,userId,userName:session.user.name ?? "Member"};
   const waiter = acquireWaiter();
   try {
     const subscribers = await redis.publish("nexa:commands",JSON.stringify(command));

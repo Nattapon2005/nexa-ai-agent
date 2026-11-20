@@ -6,7 +6,14 @@ export type Track = {
   durationMs: number;
   streamUrl: string;
   requestedBy: string;
+  requestedByName?: string;
   source: "itunes-preview" | "youtube";
+};
+
+export type SkipVoteState = {
+  trackId: string;
+  voters: string[];
+  required: number;
 };
 
 export type LoopMode = "off" | "song" | "queue";
@@ -19,6 +26,8 @@ export type PlayerState = {
   volume: number;
   loop: LoopMode;
   shuffle: boolean;
+  fairQueue?: boolean;
+  skipVotes?: SkipVoteState | null;
   startedAt: number | null;
   pausedAt?: number | null;
   voiceChannelId: string | null;
@@ -46,7 +55,7 @@ export type DiscordGuildChannel = {
   position?: number;
 };
 
-export type MusicCommand = { guildId: string; action: MusicAction; track?: Track; value?: number | string; userId: string; voiceChannelId?: string; requestId?: string };
+export type MusicCommand = { guildId: string; action: MusicAction; track?: Track; value?: number | string; userId: string; userName?: string; voiceChannelId?: string; requestId?: string };
 
 export function emptyState(guildId: string): PlayerState {
   return { guildId, current: null, upcoming: [], previous: [], paused: false, volume: 70, loop: "off", shuffle: false, startedAt: null, voiceChannelId: null };

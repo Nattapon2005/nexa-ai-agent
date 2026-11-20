@@ -9,7 +9,7 @@ import path from "node:path";
 import { Readable, PassThrough } from "node:stream";
 import { spawn, type ChildProcess } from "node:child_process";
 import ffmpegStatic from "ffmpeg-static";
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, REST, Routes, type ButtonInteraction, type ChatInputCommandInteraction, type GuildMember, type Message } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, REST, Routes, type ButtonInteraction, type ChatInputCommandInteraction, type Guild, type GuildMember, type Message } from "discord.js";
 import { AudioPlayerStatus, createAudioPlayer, createAudioResource, entersState, getVoiceConnection, joinVoiceChannel, NoSubscriberBehavior, StreamType, VoiceConnectionStatus, type AudioPlayer } from "@discordjs/voice";
 import { Redis } from "ioredis";
 import { GuildQueue, getYtCookiesPath, lookupTrack, resolveTrack, ytDlpPath } from "@nexa/music";
@@ -62,6 +62,64 @@ function serialized(guildId: string, work: () => Promise<void>): Promise<void> {
 }
 const stay247Guilds = new Set<string>();
 const trackRetryCount = new Map<string, { trackId: string; count: number }>();
+const idleLeaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const botCmdRateMap = new Map<string, number[]>();
+
+const IDLE_AUTO_LEAVE_MS = 5 * 60_000; // 5 minutes when empty or idle (unless /247 is enabled)
+
+function clearIdleLeaveTimer(guildId: string): void {
+  const existing = idleLeaveTimers.get(guildId);
+  if (existing) {
+    clearTimeout(existing);
+    idleLeaveTimers.delete(guildId);
+  }
+}
+
+function scheduleIdleLeave(guildId: string, reason: string): void {
+  clearIdleLeaveTimer(guildId);
+  if (stay247Guilds.has(guildId)) return;
+  const timer = setTimeout(() => {
+    idleLeaveTimers.delete(guildId);
+    if (stay247Guilds.has(guildId)) return;
+    const q = queueFor(guildId);
+    if (!q.state.voiceChannelId) return;
+    const guild = client.guilds.cache.get(guildId);
+    const vc = guild?.channels.cache.get(q.state.voiceChannelId);
+    const humanCount = vc && vc.isVoiceBased() ? vc.members.filter(m => !m.user.bot).size : 0;
+    const isPlayingNow = Boolean(q.state.current && !q.state.paused && players.get(guildId)?.state.status === AudioPlayerStatus.Playing);
+    if (humanCount > 0 && isPlayingNow) return;
+    console.log(`[bot] Auto-leaving voice channel in guild ${guildId} (${reason})`);
+    stopPlayer(guildId);
+    try { getVoiceConnection(guildId)?.destroy(); } catch {}
+    q.state.voiceChannelId = null;
+    q.state.skipVotes = null;
+    q.stop();
+    void publish(guildId).catch(() => undefined);
+  }, IDLE_AUTO_LEAVE_MS);
+  idleLeaveTimers.set(guildId, timer);
+}
+
+function isBotCommandRateLimited(userId: string): boolean {
+  const now = Date.now();
+  const list = (botCmdRateMap.get(userId) ?? []).filter(ts => now - ts < 10_000);
+  if (list.length >= 8) {
+    botCmdRateMap.set(userId, list);
+    return true;
+  }
+  list.push(now);
+  botCmdRateMap.set(userId, list);
+  return false;
+}
+
+function isDjOrAdmin(guild: Guild | null | undefined, member: GuildMember | null | undefined, trackRequesterId?: string): boolean {
+  if (!member) return false;
+  if (trackRequesterId && member.id === trackRequesterId) return true;
+  if (guild && guild.ownerId === member.id) return true;
+  if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+  if (member.permissions.has(PermissionFlagsBits.ManageGuild)) return true;
+  if (member.permissions.has(PermissionFlagsBits.MoveMembers)) return true;
+  return member.roles.cache.some(r => /\b(dj|nexa\s*dj)\b/i.test(r.name));
+}
 
 function connect(guildId: string, channelId: string, receive = false): AudioPlayer {
   const guild = client.guilds.cache.get(guildId);
@@ -1141,8 +1199,17 @@ function terminateStream(guildId: string): void {
   }
 }
 async function advance(guildId: string, reason: "skip" | "ended"): Promise<void> {
-  const next = queueFor(guildId).advance(reason);
-  if (next) await start(guildId, next); else { stopPlayer(guildId); await publish(guildId); }
+  const q = queueFor(guildId);
+  q.state.skipVotes = null;
+  const next = q.advance(reason);
+  if (next) {
+    clearIdleLeaveTimer(guildId);
+    await start(guildId, next);
+  } else {
+    stopPlayer(guildId);
+    scheduleIdleLeave(guildId, "queue ended");
+    await publish(guildId);
+  }
 }
 function stopPlayer(guildId: string): void {
   nextSeq(guildId);
@@ -1219,6 +1286,10 @@ async function execute(command: MusicCommand): Promise<void> {
         : command.track;
       if (!verified) throw new Error("Track unavailable");
       verified.requestedBy = command.userId;
+      const requesterMember = client.guilds.cache.get(guildId)?.members.cache.get(command.userId);
+      verified.requestedByName = command.userName || requesterMember?.displayName || requesterMember?.user.username || verified.requestedByName || command.userId;
+      clearIdleLeaveTimer(guildId);
+      q.state.skipVotes = null;
       const playerIdle = !players.get(guildId) || players.get(guildId)?.state.status === AudioPlayerStatus.Idle;
       const playImmediately = (Boolean(command.requestId) && command.value !== "queue") || playerIdle || !q.state.current;
       if (playImmediately) {
@@ -1228,7 +1299,7 @@ async function execute(command: MusicCommand): Promise<void> {
         }
         stopPlayer(guildId);
         q.state.current = verified;
-        q.state.startedAt = Date.now();
+        q.state.startedAt = null;
         q.state.paused = false;
         q.state.pausedAt = null;
         await publish(guildId);
@@ -1896,11 +1967,22 @@ async function handleInteraction(i: ChatInputCommandInteraction): Promise<void> 
   if (name === "247") {
     if (stay247Guilds.has(guildId)) {
       stay247Guilds.delete(guildId);
-      await i.reply("⚪ ปิดโหมด **24/7 Voice Stay** เรียบร้อยแล้วครับ");
+      await i.reply("⚪ ปิดโหมด **24/7 Voice Stay** เรียบร้อยแล้วครับ (บอทจะออกอัตโนมัติเมื่อห้องว่างเกิน 5 นาที)");
     } else {
       stay247Guilds.add(guildId);
+      clearIdleLeaveTimer(guildId);
       await i.reply("🟢 เปิดโหมด **24/7 Voice Stay** เรียบร้อย! บอท NEXA จะเฝ้าห้องเสียงและเชื่อมต่อกลับอัตโนมัติหากสัญญาณหลุดครับ");
     }
+    return;
+  }
+  if (name === "fairqueue") {
+    q.state.fairQueue = !q.state.fairQueue;
+    await publish(guildId);
+    await i.reply(
+      q.state.fairQueue
+        ? "⚖️ เปิดโหมด **คิวยุติธรรม (Round-Robin)** แล้ว! ระบบจะสลับคิวเพลงของสมาชิกแต่ละคนอัตโนมัติ ไม่ให้คนเดียวเพิ่มรัวแย่งคิวครับ"
+        : "⚪ ปิดโหมด **คิวยุติธรรม (Round-Robin)** แล้ว (กลับเป็นคิวแบบเรียงตามลำดับปกติ)",
+    );
     return;
   }
   if (name === "skipto") {
@@ -2003,8 +2085,45 @@ async function handleInteraction(i: ChatInputCommandInteraction): Promise<void> 
     return;
   }
   if (name === "leave") { stopPlayer(guildId); getVoiceConnection(guildId)?.destroy(); q.state.voiceChannelId = null; q.stop(); await publish(guildId); await i.reply("Left voice channel"); return; }
+  if (isBotCommandRateLimited(i.user.id)) {
+    await i.reply({ content: "⏳ คำสั่งถี่เกินไป กรุณารอสักครู่แล้วลองใหม่อีกครั้งครับ", flags: MessageFlags.Ephemeral });
+    return;
+  }
   if (!voiceChannel || (q.state.voiceChannelId && q.state.voiceChannelId !== voiceChannel.id)) { await i.reply({content:"Join the bot's voice channel to control music.",flags:MessageFlags.Ephemeral}); return; }
   if (!voiceChannel.permissionsFor(i.client.user)?.has([PermissionFlagsBits.Connect,PermissionFlagsBits.Speak])) { await i.reply({content:"Bot needs Connect and Speak permissions.",flags:MessageFlags.Ephemeral}); return; }
+
+  // Vote Skip & DJ Role Check when 3+ humans are listening in the voice channel
+  if (name === "voteskip" || name === "skip") {
+    const current = q.state.current;
+    if (!current) {
+      await i.reply({ content: "ยังไม่มีเพลงที่กำลังเล่นอยู่ครับ", flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const humanCount = voiceChannel.members.filter(m => !m.user.bot).size;
+    const canForceSkip = isDjOrAdmin(i.guild, member, current.requestedBy);
+    if (humanCount >= 3 && (!canForceSkip || name === "voteskip")) {
+      const required = Math.ceil(humanCount / 2);
+      const existing = q.state.skipVotes && q.state.skipVotes.trackId === current.id
+        ? q.state.skipVotes
+        : { trackId: current.id, voters: [] as string[], required };
+      existing.required = required;
+      if (!existing.voters.includes(i.user.id)) {
+        existing.voters.push(i.user.id);
+      }
+      q.state.skipVotes = existing;
+      if (existing.voters.length < required) {
+        await publish(guildId);
+        await i.reply(
+          `🗳️ **โหวตข้ามเพลง** (${existing.voters.length}/${required} เสียง) สำหรับ **${current.title}**\n` +
+          `พิมพ์ \`/skip\` หรือ \`/voteskip\` เพื่อร่วมโหวต *(ผู้ที่มีบทบาท DJ / แอดมิน / ผู้ขอเพลง สามารถข้ามได้ทันที)*`,
+        );
+        return;
+      }
+      // Threshold reached -> clear votes and fall through to skip!
+      q.state.skipVotes = null;
+    }
+  }
+
   await i.deferReply();
   try {
     let track: Track | undefined;
@@ -2012,11 +2131,13 @@ async function handleInteraction(i: ChatInputCommandInteraction): Promise<void> 
       const trackPromise = resolveTrack(i.options.getString("query",true));
       connect(guildId,voiceChannel.id);
       track = await trackPromise ?? undefined;
+      if (track) track.requestedByName = member?.displayName || i.user.username;
       if (!track) throw new Error("Song not found");
       track.requestedBy = i.user.id;
     }
     const value = name === "volume" ? i.options.getInteger("percent",true) : name === "loop" ? i.options.getString("mode",true) : name === "remove" ? i.options.getInteger("position",true)-1 : undefined;
-    await serialized(guildId,() => execute({guildId,action:name as MusicCommand["action"],track,value,userId:i.user.id,voiceChannelId:voiceChannel.id}));
+    const resolvedAction = (name === "voteskip" ? "skip" : name) as MusicCommand["action"];
+    await serialized(guildId,() => execute({guildId,action:resolvedAction,track,value,userId:i.user.id,userName:member?.displayName || i.user.username,voiceChannelId:voiceChannel.id}));
     if (track && q.state.current) {
       const queued = q.state.current.id !== track.id || q.state.current.source !== track.source;
       await i.editReply({content:queued ? `Added **${track.title}** to the queue.` : undefined,...playerCard(q.state.current,q.state.paused,q.state.upcoming.length,q.state.loop)});
@@ -2059,12 +2180,63 @@ client.on(Events.MessageCreate, async (message: Message) => {
     await message.reply(e instanceof Error ? e.message : "AI unavailable").catch(() => undefined);
   }
 });
+// Auto-leave voice channel when empty for 5 minutes (saves CPU/RAM unless /247 is enabled)
+client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+  const guildId = oldState.guild?.id ?? newState.guild?.id;
+  if (!guildId) return;
+  const q = queues.get(guildId);
+  if (!q?.state.voiceChannelId) return;
+  const botChannel = client.guilds.cache.get(guildId)?.channels.cache.get(q.state.voiceChannelId);
+  if (!botChannel || !botChannel.isVoiceBased()) return;
+  const humanCount = botChannel.members.filter(m => !m.user.bot).size;
+  if (humanCount === 0) {
+    scheduleIdleLeave(guildId, "voice channel empty");
+  } else {
+    clearIdleLeaveTimer(guildId);
+  }
+});
+
+async function hydrateQueuesFromRedis(): Promise<void> {
+  try {
+    const keys = await redis.keys("nexa:state:*");
+    let restored = 0;
+    for (const key of keys) {
+      const raw = await redis.get(key);
+      if (!raw) continue;
+      try {
+        const saved = JSON.parse(raw) as Partial<PlayerState>;
+        if (!saved.guildId || (!saved.current && !(saved.upcoming?.length))) continue;
+        const q = queueFor(saved.guildId);
+        q.state = {
+          ...q.state,
+          ...saved,
+          // Keep paused on boot until someone resumes or joins voice
+          paused: Boolean(saved.current),
+          startedAt: null,
+          pausedAt: null,
+          voiceChannelId: null,
+          upcoming: Array.isArray(saved.upcoming) ? saved.upcoming : [],
+          previous: Array.isArray(saved.previous) ? saved.previous : [],
+          skipVotes: null,
+        };
+        restored++;
+      } catch {}
+    }
+    if (restored > 0) {
+      console.log(`[bot] Hydrated ${restored} guild queue(s) from Redis after restart`);
+    }
+  } catch (err) {
+    console.warn("[bot] Could not hydrate queues from Redis:", err);
+  }
+}
+
 client.once(Events.ClientReady, async () => {
   console.log(`Nexa ready as ${client.user?.tag}`);
+  await hydrateQueuesFromRedis();
   if (client.user && token) {
     try {
       await new REST({ version: "10" }).setToken(token).put(Routes.applicationCommands(client.user.id), { body: slashCommandsJson });
-      console.log(`Auto-registered ${slashCommandsJson.length} slash commands (/jarvis, /role, /online, /ai, etc.)`);
+      console.log(`Auto-registered ${slashCommandsJson.length} slash commands (/jarvis, /role, /online, /ai, /fairqueue, /voteskip, etc.)`);
     } catch (err) {
       console.warn("Could not auto-register slash commands:", err);
     }

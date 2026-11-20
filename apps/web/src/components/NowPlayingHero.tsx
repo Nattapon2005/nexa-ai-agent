@@ -95,10 +95,10 @@ export default function NowPlayingHero({ lyricsSlot }: NowPlayingHeroProps) {
                 </div>
               </div>
 
-              {current.requestedBy && (
+              {(current.requestedByName || current.requestedBy) && (
                 <div className="nph-requested-by">
                   <Sparkles size={13} />
-                  <span>Added by <strong>{current.requestedBy}</strong></span>
+                  <span>Added by <strong>{current.requestedByName || current.requestedBy}</strong></span>
                 </div>
               )}
             </div>

@@ -335,7 +335,29 @@ export class GuildQueue {
   constructor(guildId: string) { this.state = emptyState(guildId); }
   add(track: Track, next = false): boolean {
     if (!this.state.current) { this.state.current = track; this.state.startedAt = Date.now(); return true; }
-    if (next) this.state.upcoming.unshift(track); else this.state.upcoming.push(track);
+    if (next) {
+      this.state.upcoming.unshift(track);
+      return false;
+    }
+    if (this.state.fairQueue && track.requestedBy) {
+      // Round-robin fair insertion: interleave tracks fairly by requester
+      const userId = track.requestedBy;
+      const userExistingCount = this.state.upcoming.filter(t => t.requestedBy === userId).length;
+      const roundCounts = new Map<string, number>();
+      let insertIdx = this.state.upcoming.length;
+      for (let i = 0; i < this.state.upcoming.length; i++) {
+        const owner = this.state.upcoming[i]!.requestedBy || "unknown";
+        const count = roundCounts.get(owner) ?? 0;
+        if (count > userExistingCount) {
+          insertIdx = i;
+          break;
+        }
+        roundCounts.set(owner, count + 1);
+      }
+      this.state.upcoming.splice(insertIdx, 0, track);
+      return false;
+    }
+    this.state.upcoming.push(track);
     return false;
   }
   advance(reason: "skip" | "ended" = "skip"): Track | null {

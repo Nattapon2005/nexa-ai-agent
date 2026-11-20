@@ -16,6 +16,8 @@ export const slashCommandsJson = [
   new SlashCommandBuilder().setName("move").setDescription("Move a song from one queue position to another").addIntegerOption(x => x.setName("from").setDescription("Current position").setMinValue(1).setRequired(true)).addIntegerOption(x => x.setName("to").setDescription("New position").setMinValue(1).setRequired(true)),
   new SlashCommandBuilder().setName("lyrics").setDescription("แสดงเนื้อเพลงของเพลงที่กำลังเล่นอยู่ตอนนี้"),
   new SlashCommandBuilder().setName("247").setDescription("เปิด/ปิดโหมดให้บอท NEXA เฝ้าห้องเสียงตลอด 24/7"),
+  new SlashCommandBuilder().setName("fairqueue").setDescription("เปิด/ปิดโหมดคิวยุติธรรม (Round-Robin สลับเพลงของแต่ละคนไม่ให้คนเดียวแย่งคิว)"),
+  new SlashCommandBuilder().setName("voteskip").setDescription("โหวตข้ามเพลงปัจจุบันเมื่อมีคนฟังหลายคนในห้องเสียง"),
   new SlashCommandBuilder().setName("invite").setDescription("รับลิงก์เชิญบอท NEXA เข้าเซิร์ฟเวอร์ (สิทธิ์ปลอดภัย ไม่ขอผู้ดูแลระบบ)"),
   new SlashCommandBuilder().setName("ai").setDescription("พูดคุยกับ J.A.R.V.I.S. / NEXA AI เหมือน ChatGPT").addStringOption(x => x.setName("question").setDescription("พิมพ์ข้อความหรือคำสั่งของคุณ").setRequired(true)),
   new SlashCommandBuilder().setName("jarvis").setDescription("เปิดแผงควบคุม J.A.R.V.I.S. (เช็คคนออนไลน์, รับยศ, ซ่อมระบบ, สถานะเซิร์ฟเวอร์)"),
