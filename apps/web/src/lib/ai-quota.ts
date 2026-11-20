@@ -50,3 +50,4 @@ export async function consumeAiQuota(userId: string, isOwner: boolean, isSignedI
     tier,
   };
 }
+

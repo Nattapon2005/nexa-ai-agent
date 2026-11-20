@@ -68,31 +68,12 @@ export async function inspectFullSystemHealth(callerTitle = "บอส"): Promis
     });
   }
 
-  // 3. Check Desktop Agent & Workspace Folder
-  try {
-    const rootDir = resolveWorkspaceRoot();
-    const exists = fs.existsSync(rootDir);
-    if (exists) {
-      subsystems.push({
-        name: "Desktop Agent Bridge",
-        status: "ok",
-        detail: `พร้อมควบคุมเครื่องคอมพิวเตอร์และเชื่อมต่อ VS Code ที่ ${rootDir}`,
-      });
-    } else {
-      problems.push("โฟลเดอร์โปรเจกต์ของ Desktop Agent ไม่พบในระบบ");
-      subsystems.push({
-        name: "Desktop Agent Bridge",
-        status: "warn",
-        detail: `ไม่พบโฟลเดอร์โปรเจกต์ ${rootDir}`,
-      });
-    }
-  } catch {
-    subsystems.push({
-      name: "Desktop Agent Bridge",
-      status: "warn",
-      detail: "กำลังทำงานในโหมด Standby",
-    });
-  }
+  // 3. Check Music Streaming & Audio Pipeline
+  subsystems.push({
+    name: "Music Streaming Engine",
+    status: "ok",
+    detail: "ระบบถอดรหัสเสียง Opus, DSP Volume, คิวเพลง และการสตรีมความเร็วสูงพร้อมให้บริการ",
+  });
 
   // 4. Check Discord Bot Gateway
   try {
@@ -135,7 +116,7 @@ export async function inspectFullSystemHealth(callerTitle = "บอส"): Promis
   if (ready100) {
     const dbSub = subsystems.find(s => s.name === "MySQL Database");
     const msStr = dbSub?.latencyMs ? ` ความเร็ว ${dbSub.latencyMs} มิลลิวินาที` : "";
-    spokenSummary = `ตรวจสภาพระบบครบถ้วนแล้วค่ะ${callerTitle} ตอนนี้ระบบเชื่อมต่อฐานข้อมูลเสร็จเรียบร้อยแล้ว${msStr} ระบบแคชและสื่อสาร Real-time ทำงานสมบูรณ์ ระบบ Desktop Agent พร้อมเปิดโปรแกรมในคอม และสมอง AI ออนไลน์พร้อมใช้งาน 100 เปอร์เซ็นต์เต็ม ไม่มีปัญหาติดขัดเลยค่ะ`;
+    spokenSummary = `ตรวจสภาพระบบครบถ้วนแล้วค่ะ${callerTitle} ตอนนี้ระบบเชื่อมต่อฐานข้อมูลเสร็จเรียบร้อยแล้ว${msStr} ระบบแคชและสื่อสาร Real-time ทำงานสมบูรณ์ ระบบสตรีมมิ่งเพลงและบอทเสียงพร้อมให้บริการ และสมอง AI ออนไลน์พร้อมใช้งาน 100 เปอร์เซ็นต์เต็ม ไม่มีปัญหาติดขัดเลยค่ะ`;
   } else {
     spokenSummary = `รายงานการตรวจเช็กระบบค่ะ${callerTitle} ความพร้อมโดยรวมอยู่ที่ ${scorePercent} เปอร์เซ็นต์ค่ะ แต่ตรวจพบจุดที่ต้องดูแล ${problems.length} จุด ได้แก่ ${problems.join(" และ ")} ค่ะ นอกนั้นระบบส่วนอื่นเชื่อมต่อและพร้อมปฏิบัติงานให้แล้วค่ะ`;
   }

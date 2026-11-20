@@ -1322,13 +1322,6 @@ export default function AIChat({
           });
           return null;
         }
-        if (intent.action === "email_check") {
-          setDesktopTask({
-            label: intent.timeframe === "yesterday" ? "✉️ สรุปอีเมลเมื่อวาน" : "✉️ ตรวจสอบ Gmail วันนี้",
-            time: new Date().toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit", hour12: false }),
-          });
-          return null;
-        }
         if (intent.action === "daily_agenda") {
           setDesktopTask({
             label: "📋 ตรวจสอบสิ่งที่ต้องจัดการวันนี้",
@@ -1340,16 +1333,6 @@ export default function AIChat({
       }
 
       if (intent.type === "desktop") {
-        const label =
-          intent.action === "open_url"
-            ? `🌐 เปิด ${intent.targetName}`
-            : intent.action === "open_vscode"
-              ? `💻 เปิด VS Code (${intent.projectLabel})`
-              : `⚡ เปิด ${intent.appName}`;
-        setDesktopTask({
-          label,
-          time: new Date().toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit", hour12: false }),
-        });
         return null;
       }
 
@@ -2486,7 +2469,7 @@ export default function AIChat({
             ref={inpRef}
             type="text"
             autoComplete="off"
-            placeholder="พูดคุยกับ NEXA ได้เลยค่ะบอส เช่น เปิด Google, เปิด Gmail, เปิด VS Code, สรุปข่าวเทคโนโลยี, เปิดเพลง..."
+            placeholder="พูดคุยกับ NEXA เช่น เปิดเพลงไทยฮิต, ค้นหาเพลงสากลเพราะๆ, ข้ามเพลง, ขอเพลงชิลๆ, ถามคำถามทั่วไป..."
             aria-label="ข้อความถึง NEXA"
           />
           <button

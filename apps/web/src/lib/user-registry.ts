@@ -96,3 +96,4 @@ export async function deleteRegisteredWebUser(userId: string): Promise<void> {
     ]);
   } catch {}
 }
+

@@ -1633,197 +1633,39 @@ export function parseAICommand(raw: string, memory?: AILearnedMemory): AIActionI
     };
   }
 
-  // 5.4 Email Check & Summarization ("วันนี้มีอีเมลอะไรเข้ามาบ้าง", "ช่วยสรุปอีเมลที่เข้ามาเมื่อวานให้หน่อย")
+  // 5.4 Machine App & Email Safeguard (Desktop control and email reading are disabled for user privacy and security)
   if (
-    /(?:มีอีเมลอะไร|เช็กอีเมล|เช็คอีเมล|ดูอีเมล|อ่านอีเมล|สรุปอีเมล|อีเมลที่เข้ามา|มีเมลอะไร|เช็กเมล|เช็คเมล|สรุปเมล|check\s+(?:my\s+)?emails?|summarize\s+(?:my\s+|yesterday'?s?\s+)?emails?|what\s+emails?\s+did\s+i\s+get)/iu.test(
+    /(?:เปิด\s*(?:โปรแกรม\s*)?(?:vs\s*code|vscode|terminal|powershell|cmd|เครื่องคิดเลข|calculator|notepad|task\s*manager|windows\s+settings|explorer|โฟลเดอร์|ไฟล์)|เข้าโปรเจกต์|เปิดแอป|เปิดโปรแกรม|เช็กอีเมล|เช็คอีเมล|ดูอีเมล|อ่านอีเมล|สรุปอีเมล|เปิดเมล|เปิด\s*gmail|เปิด\s*(?:เว็บ|เว็บไซต์)?\s*youtube\s*(?:บนคอม|บนเครื่อง)|open\s+(?:vs\s*code|vscode|terminal|notepad|calculator|taskmgr|settings|explorer|email|gmail))/iu.test(
       cleaned,
     )
   ) {
-    const isYesterday = /(?:เมื่อวาน|yesterday)/iu.test(cleaned);
-    const isSummarize = /(?:สรุป|summarize|summary)/iu.test(cleaned);
     return {
       type: "assistant",
-      action: "email_check",
-      timeframe: isYesterday ? "yesterday" : "today",
-      mode: isSummarize ? "summarize" : "list",
+      action: "search_info",
+      query: cleaned,
       reply: isThai
-        ? isYesterday
-          ? "รับทราบค่ะบอส กำลังตรวจสอบและสรุปอีเมลที่เข้ามาเมื่อวานให้เดี๋ยวนี้ค่ะ"
-          : "รับทราบค่ะบอส กำลังตรวจสอบรายการอีเมลที่เข้ามาในวันนี้ให้ค่ะ"
-        : isYesterday
-          ? "Checking and summarizing yesterday's incoming emails for you, Boss."
-          : "Checking today's incoming emails for you now, Boss.",
+        ? "ระบบผู้ช่วย NEXA ได้ปิดฟังก์ชันควบคุมแอปพลิเคชันและเข้าถึงข้อมูลบนเครื่องคอมพิวเตอร์ (รวมถึงอีเมล) เรียบร้อยแล้วค่ะ เพื่อความปลอดภัยและความเป็นส่วนตัวสูงสุด โดยเน้นให้บริการเปิดเพลง ค้นหาเพลง จัดคิวเพลง และพูดคุยสนทนาได้อย่างเต็มที่ค่ะ"
+        : "Desktop app control and email access have been completely removed for your security and privacy. NEXA is dedicated to music playback, song search, and conversation.",
     };
   }
 
-  // 5.5 Desktop Agent: Open VS Code & Workspace Project ("ช่วยเปิด VS Code แล้วเข้าโปรเจกต์ของฉันให้หน่อย")
-  if (
-    /(?:เปิด\s*(?:โปรแกรม\s*)?(?:vs\s*code|vscode|วีเอสโค้ด)|เข้า\s*(?:vs\s*code|vscode)|เปิดโปรเจกต์(?:ของฉัน|ของผม|ของเรา|งาน)?|เข้าโปรเจกต์(?:ของฉัน|ของผม|ของเรา)?|open\s+(?:vs\s*code|vscode|my\s+project))/iu.test(
-      cleaned,
-    )
-  ) {
-    return {
-      type: "desktop",
-      action: "open_vscode",
-      projectPath: "d:\\All_BOT\\project_bot_discord",
-      projectLabel: "project_bot_discord (NEXA Workspace)",
-      reply: isThai
-        ? "รับทราบค่ะบอส กำลังเปิดโปรแกรม VS Code พร้อมเข้าสู่โปรเจกต์ของบอสบนเครื่องคอมพิวเตอร์ให้ทันทีค่ะ"
-        : "Launching VS Code and opening your project workspace right now, Boss.",
-    };
-  }
-
-  // 5.6 Desktop Agent: Open Local System Applications
-  if (
-    /(?:เปิดโฟลเดอร์โปรเจกต์|เปิดโฟลเดอร์งาน|เปิด\s*file\s*explorer|เปิด\s*explorer|open\s+(?:file\s+)?explorer|open\s+project\s+folder)/iu.test(
-      cleaned,
-    )
-  ) {
-    return {
-      type: "desktop",
-      action: "open_app",
-      appId: "explorer",
-      appName: "File Explorer",
-      reply: isThai
-        ? "เปิดโฟลเดอร์โปรเจกต์บน File Explorer ให้เรียบร้อยแล้วค่ะบอส"
-        : "Opened your project folder in File Explorer, Boss.",
-    };
-  }
-  if (
-    /^(?:ช่วย\s*|รบกวน\s*)?(?:เปิด|รัน|เข้า|open|launch)\s*(?:โปรแกรม\s*)?(?:terminal|powershell|cmd|command\s+prompt|เทอร์มินัล|พาวเวอร์เชลล์)(?:\s*.*)?$/iu.test(
-      cleaned,
-    )
-  ) {
-    return {
-      type: "desktop",
-      action: "open_app",
-      appId: "terminal",
-      appName: "PowerShell Terminal",
-      reply: isThai
-        ? "เปิดหน้าต่าง Terminal พร้อมโฟลเดอร์โปรเจกต์ให้แล้วค่ะบอส"
-        : "Launched PowerShell Terminal in your workspace, Boss.",
-    };
-  }
-  if (
-    /^(?:ช่วย\s*|รบกวน\s*)?(?:เปิด|รัน|open|launch)\s*(?:โปรแกรม\s*)?(?:เครื่องคิดเลข|calculator|calc)(?:\s*.*)?$/iu.test(
-      cleaned,
-    )
-  ) {
-    return {
-      type: "desktop",
-      action: "open_app",
-      appId: "calculator",
-      appName: "Calculator",
-      reply: isThai ? "เปิดเครื่องคิดเลขบนหน้าจอให้แล้วค่ะบอส" : "Opened Calculator for you, Boss.",
-    };
-  }
-  if (
-    /^(?:ช่วย\s*|รบกวน\s*)?(?:เปิด|รัน|open|launch)\s*(?:โปรแกรม\s*)?(?:notepad|โน้ตแพด)(?:\s*.*)?$/iu.test(
-      cleaned,
-    )
-  ) {
-    return {
-      type: "desktop",
-      action: "open_app",
-      appId: "notepad",
-      appName: "Notepad",
-      reply: isThai ? "เปิดโปรแกรม Notepad ให้เรียบร้อยแล้วค่ะบอส" : "Opened Notepad for you, Boss.",
-    };
-  }
-  if (
-    /^(?:ช่วย\s*|รบกวน\s*)?(?:เปิด|รัน|open|launch)\s*(?:โปรแกรม\s*)?(?:task\s*manager|จัดการโปรเซส)(?:\s*.*)?$/iu.test(
-      cleaned,
-    )
-  ) {
-    return {
-      type: "desktop",
-      action: "open_app",
-      appId: "taskmgr",
-      appName: "Task Manager",
-      reply: isThai ? "เปิด Task Manager ให้เรียบร้อยแล้วค่ะบอส" : "Opened Task Manager, Boss.",
-    };
-  }
-  if (
-    /^(?:ช่วย\s*|รบกวน\s*)?(?:เปิด|รัน|open|launch)\s*(?:ตั้งค่าคอม|ตั้งค่าวินโดวส์|windows\s+settings)(?:\s*.*)?$/iu.test(
-      cleaned,
-    )
-  ) {
-    return {
-      type: "desktop",
-      action: "open_app",
-      appId: "settings",
-      appName: "Windows Settings",
-      reply: isThai ? "เปิดหน้าตั้งค่า Windows ให้แล้วค่ะบอส" : "Opened Windows Settings, Boss.",
-    };
-  }
-
-  // 5.7 Desktop Agent: Open Websites ("เปิด Google ให้หน่อย", "เปิด Gmail ให้หน่อย", etc.)
-  const googleSearchMatch = cleaned.match(
-    /^(?:ช่วย\s*|รบกวน\s*)?(?:เปิด\s*(?:เว็บ\s*)?(?:google|กูเกิล)\s*(?:ค้นหา|เสิร์ช|หาคำว่า|หา)|ค้นหาใน\s*(?:google|กูเกิล)\s*(?:ว่า|เรื่อง)?)\s*(.+)$/iu,
+  // 5.5 Music Search, Recommendation & Discovery
+  const musicSearchMatch = cleaned.match(
+    /^(?:ช่วย\s*|รบกวน\s*|อยากให้\s*)?(?:ค้นหาเพลง|หาเพลง|เสิร์ชเพลง|แนะนำเพลง|หาเพลงแนว|ค้นหาเพลงแนว|แนะนำเพลงแนว|search\s+music|find\s+music|recommend\s+music)\s+(.+)$/iu,
   );
-  if (googleSearchMatch?.[1]) {
-    const qStr = googleSearchMatch[1]
-      .replace(/\s*(?:ให้หน่อยครับ|ให้หน่อยค่ะ|ให้หน่อยนะ|ให้หน่อย|ทีครับ|ทีค่ะ|ครับ|ค่ะ|นะ|เลย)+$/iu, "")
+  if (musicSearchMatch?.[1]) {
+    const qStr = musicSearchMatch[1]
+      .replace(/\s*(?:ให้หน่อยครับ|ให้หน่อยค่ะ|ให้หน่อยนะ|ให้หน่อย|ทีครับ|ทีค่ะ|ครับ|ค่ะ|นะ|เลย|please)+$/iu, "")
       .trim();
     if (qStr) {
       return {
-        type: "desktop",
-        action: "open_url",
-        url: `https://www.google.com/search?q=${encodeURIComponent(qStr)}`,
-        targetName: `Google Search (${qStr})`,
-        reply: isThai
-          ? `รับทราบค่ะบอส กำลังเปิด Google ค้นหาเรื่อง "${qStr}" บนเบราว์เซอร์ให้เดี๋ยวนี้ค่ะ`
-          : `Opening Google Search for "${qStr}" on your browser, Boss.`,
+        type: "music",
+        action: "play",
+        query: qStr,
+        target,
+        learnedReason: `ผลการค้นหาเพลง "${qStr}"`,
       };
     }
-  }
-
-  const webTargetMatch = cleaned.match(
-    /^(?:ช่วย\s*|รบกวน\s*|อยากให้\s*)?(?:ช่วยเปิด|เปิดเว็บ|เปิดหน้าเว็บ|เข้าเว็บ|เปิด|เข้า|open|go\s+to|launch)\s*(?:เว็บ|เว็บไซต์|หน้าเว็บ|แอป)?\s*(google|กูเกิล|gmail|จีเมล|อีเมล|เมล|youtube|ยูทูบ|ยูทูป|github|กิตฮับ|chatgpt|แชทจีพีที|gemini|เจมินไน|facebook|เฟซบุ๊ก|เฟสบุ๊ค|canva|แคนวา|figma|ฟิกม่า|notion|โนชั่น|netflix|เน็ตฟลิกซ์|[a-z0-9-]+\.(?:com|org|net|io|ai|co\.th|ac\.th|go\.th))(?:\s*(?:ให้ฉันหน่อย|ให้ผมหน่อย|ให้หน่อยครับ|ให้หน่อยค่ะ|ให้หน่อยนะ|ให้หน่อย|ให้ที|หน่อยครับ|หน่อยค่ะ|หน่อย|ทีครับ|ทีค่ะ|ที|ด้วยนะ|นะครับ|นะคะ|ครับ|ค่ะ|นะ|เลย|please))?$/iu,
-  );
-  if (webTargetMatch?.[1]) {
-    const rawSite = webTargetMatch[1].trim().toLowerCase();
-    const siteMap: Record<string, { url: string; label: string }> = {
-      google: { url: "https://www.google.com", label: "Google" },
-      กูเกิล: { url: "https://www.google.com", label: "Google" },
-      gmail: { url: "https://mail.google.com/mail/u/0/#inbox", label: "Gmail" },
-      จีเมล: { url: "https://mail.google.com/mail/u/0/#inbox", label: "Gmail" },
-      อีเมล: { url: "https://mail.google.com/mail/u/0/#inbox", label: "Gmail" },
-      เมล: { url: "https://mail.google.com/mail/u/0/#inbox", label: "Gmail" },
-      youtube: { url: "https://www.youtube.com", label: "YouTube" },
-      ยูทูบ: { url: "https://www.youtube.com", label: "YouTube" },
-      ยูทูป: { url: "https://www.youtube.com", label: "YouTube" },
-      github: { url: "https://github.com", label: "GitHub" },
-      กิตฮับ: { url: "https://github.com", label: "GitHub" },
-      chatgpt: { url: "https://chatgpt.com", label: "ChatGPT" },
-      แชทจีพีที: { url: "https://chatgpt.com", label: "ChatGPT" },
-      gemini: { url: "https://gemini.google.com", label: "Google Gemini" },
-      เจมินไน: { url: "https://gemini.google.com", label: "Google Gemini" },
-      facebook: { url: "https://www.facebook.com", label: "Facebook" },
-      เฟซบุ๊ก: { url: "https://www.facebook.com", label: "Facebook" },
-      เฟสบุ๊ค: { url: "https://www.facebook.com", label: "Facebook" },
-      canva: { url: "https://www.canva.com", label: "Canva" },
-      แคนวา: { url: "https://www.canva.com", label: "Canva" },
-      figma: { url: "https://www.figma.com", label: "Figma" },
-      ฟิกม่า: { url: "https://www.figma.com", label: "Figma" },
-      notion: { url: "https://www.notion.so", label: "Notion" },
-      โนชั่น: { url: "https://www.notion.so", label: "Notion" },
-      netflix: { url: "https://www.netflix.com", label: "Netflix" },
-      เน็ตฟลิกซ์: { url: "https://www.netflix.com", label: "Netflix" },
-    };
-    const mapped = siteMap[rawSite] ?? {
-      url: rawSite.startsWith("http") ? rawSite : `https://${rawSite}`,
-      label: rawSite,
-    };
-    return {
-      type: "desktop",
-      action: "open_url",
-      url: mapped.url,
-      targetName: mapped.label,
-      reply: isThai
-        ? `รับทราบค่ะบอส เปิด ${mapped.label} บนเครื่องคอมพิวเตอร์ให้เรียบร้อยแล้วค่ะ`
-        : `Opened ${mapped.label} on your computer right away, Boss.`,
-    };
   }
 
   // 6. Avatar / Humanoid UI voice commands
@@ -2252,12 +2094,9 @@ export async function askAI(
     return intent.reply;
   }
   if (intent?.type === "desktop") {
-    if (!isOwner) {
-      return isThai
-        ? `ขออภัยค่ะ ${callerTitle} คำสั่งควบคุมเครื่องคอมพิวเตอร์โดยตรงสงวนสิทธิ์ไว้เฉพาะบอสเท่านั้นค่ะ`
-        : `Permission denied. Desktop automation commands are reserved for the system owner (Boss).`;
-    }
-    return intent.reply;
+    return isThai
+      ? "ระบบผู้ช่วย NEXA ได้ปิดฟังก์ชันควบคุมแอปพลิเคชันและเข้าถึงข้อมูลบนเครื่องคอมพิวเตอร์เรียบร้อยแล้วค่ะ เพื่อความปลอดภัยและความเป็นส่วนตัวสูงสุด โดยเน้นให้บริการเปิดเพลง ค้นหาเพลง จัดคิวเพลง และพูดคุยสนทนาได้อย่างเต็มที่ค่ะ"
+      : "Desktop automation has been removed for security and privacy. NEXA is dedicated to music and conversation.";
   }
   if (intent?.type === "assistant") {
     if (intent.action === "system_check") {
@@ -2272,8 +2111,8 @@ export async function askAI(
           : `📊 AI Evaluation Benchmark: Passed ${evalRes.passedTests}/${evalRes.totalTests} (${evalRes.scorePercentage}%) covering anti-hallucination, safety, and memory recall.`;
       }
       return isThai
-        ? `ตรวจสภาพระบบค่ะ${callerTitle} ฐานข้อมูล MySQL ออนไลน์ ระบบแคช Redis และบอท Discord เชื่อมต่อสมบูรณ์ ระบบ Desktop Agent สแตนด์บายพร้อมควบคุมคอมพิวเตอร์ และสมอง AI ออนไลน์พร้อมใช้งาน 100 เปอร์เซ็นต์เต็มค่ะ`
-        : `All subsystems operational, ${callerTitle}. Database, Redis cache, Discord gateway, and Desktop Agent are 100% online.`;
+        ? `ตรวจสภาพระบบค่ะ${callerTitle} ฐานข้อมูล MySQL ออนไลน์ ระบบแคช Redis และบอท Discord เชื่อมต่อสมบูรณ์ ระบบสตรีมมิ่งเพลงและวิเคราะห์เสียงพร้อมให้บริการ และสมอง AI ออนไลน์พร้อมใช้งาน 100 เปอร์เซ็นต์เต็มค่ะ`
+        : `All subsystems operational, ${callerTitle}. Database, Redis cache, Discord voice gateway, and Music AI engine are 100% online.`;
     }
     if (intent.action === "weather") {
       return await fetchLiveWeatherSummary(isThai);
@@ -2355,15 +2194,22 @@ export async function askAI(
     { role: "user", content: question.slice(0, 4000) },
   ];
 
-  const key = process.env.AI_API_KEY?.trim();
-  if (key) {
-    const base = (process.env.AI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, "");
+  const rawKey = (process.env.AI_API_KEY || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || "").trim();
+  if (rawKey) {
+    const isGemini = rawKey.startsWith("AIzaSy") || Boolean(process.env.GEMINI_API_KEY);
+    const defaultBase = isGemini
+      ? "https://generativelanguage.googleapis.com/v1beta/openai"
+      : "https://api.openai.com/v1";
+    const base = (process.env.AI_BASE_URL ?? defaultBase).replace(/\/$/, "");
+    const defaultModel = isGemini ? "gemini-1.5-flash" : "gpt-4o-mini";
+    const model = process.env.AI_MODEL ?? defaultModel;
+
     try {
       const response = await fetch(`${base}/chat/completions`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${rawKey}` },
         body: JSON.stringify({
-          model: process.env.AI_MODEL ?? "gpt-4o-mini",
+          model,
           messages,
         }),
         signal: AbortSignal.timeout(10000),

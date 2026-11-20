@@ -11,8 +11,6 @@ import {
 import { auth } from "@/lib/auth";
 import {
   buildDailyAgendaSummary,
-  checkAndSummarizeEmails,
-  executeDesktopIntent,
 } from "@/lib/desktop-agent";
 import { resolveCallerAuth } from "@/lib/owner";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
@@ -152,17 +150,11 @@ export async function POST(request: Request) {
 
   let answer = "";
   let source = "direct";
-  let desktopResult: { ok: boolean; detail: string } | null = null;
+  const desktopResult: { ok: boolean; detail: string } | null = null;
 
   if (intent?.type === "desktop") {
-    if (!isOwner) {
-      answer = `ขออภัยค่ะ ${callerTitle} คำสั่งควบคุมเครื่องคอมพิวเตอร์โดยตรงสงวนสิทธิ์ไว้เฉพาะบอสเท่านั้นค่ะ`;
-      source = "desktop_restricted";
-    } else {
-      desktopResult = await executeDesktopIntent(intent);
-      answer = intent.reply;
-      source = `desktop_${intent.action}`;
-    }
+    answer = "ระบบผู้ช่วย NEXA ได้ปิดฟังก์ชันควบคุมแอปพลิเคชันและเข้าถึงข้อมูลบนเครื่องคอมพิวเตอร์เรียบร้อยแล้วค่ะ เพื่อความปลอดภัยและความเป็นส่วนตัวสูงสุด โดยเน้นให้บริการเปิดเพลง ค้นหาเพลง จัดคิวเพลง และพูดคุยสนทนาได้อย่างเต็มที่ค่ะ";
+    source = "desktop_disabled";
   } else if (intent?.type === "assistant" && intent.action === "system_check") {
     const health = await inspectFullSystemHealth(callerTitle);
     answer = health.spokenSummary;
@@ -182,8 +174,8 @@ export async function POST(request: Request) {
     answer = await fetchLiveTechNewsSummary(true, callerTitle);
     source = "live_tech_news";
   } else if (intent?.type === "assistant" && intent.action === "email_check") {
-    answer = await checkAndSummarizeEmails(intent.timeframe, intent.mode, callerTitle, isOwner);
-    source = `email_${intent.mode}_${intent.timeframe}`;
+    answer = "ระบบผู้ช่วย NEXA ได้ปิดฟังก์ชันการเข้าถึงกล่องจดหมายอีเมลเรียบร้อยแล้วค่ะ เพื่อความปลอดภัยและความเป็นส่วนตัวสูงสุด";
+    source = "email_disabled";
   } else if (intent?.type === "assistant" && intent.action === "daily_agenda") {
     const fallbackProfile: BrainProfileRecord = dbProfile ?? {
       id: "boss",
