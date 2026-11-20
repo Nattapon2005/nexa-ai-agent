@@ -4,6 +4,7 @@ import "./chat.css";
 import "./workspace.css";
 import "./music-modes.css";
 import "./listening-polish.css";
+import CookieBanner from "@/components/CookieBanner";
 
 const siteUrl = process.env.NEXTAUTH_URL || "https://nexamusic.duckdns.org";
 
@@ -76,7 +77,10 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="th">
-      <body>{children}</body>
+      <body>
+        {children}
+        <CookieBanner />
+      </body>
     </html>
   );
 }

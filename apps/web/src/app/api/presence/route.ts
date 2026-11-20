@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { auth } from "@/lib/auth";
 import { redis } from "@/lib/redis";
 
 export const dynamic = "force-dynamic";
@@ -36,7 +37,23 @@ function cleanExpiredUsers(users: Record<string, PresenceUser>): PresenceUser[] 
   });
 }
 
-export async function GET() {
+/**
+ * PDPA Data Minimization:
+ * - Unauthenticated guests ONLY receive the aggregate count (never personal Discord IDs, names, avatars, or server names).
+ * - Authenticated users receive sanitized display fields (raw Discord IDs of other users are redacted).
+ */
+function sanitizeForViewer(users: PresenceUser[], viewerDiscordId: string | null) {
+  if (!viewerDiscordId) {
+    return [];
+  }
+  return users.map((u, idx) => ({
+    ...u,
+    userId: u.userId === viewerDiscordId ? u.userId : `member-${idx + 1}`,
+    guildId: u.userId === viewerDiscordId ? u.guildId : null,
+  }));
+}
+
+async function getMergedActiveUsers(): Promise<PresenceUser[]> {
   const merged: Record<string, PresenceUser> = {};
 
   for (const [id, u] of memoryPresence.entries()) {
@@ -65,35 +82,44 @@ export async function GET() {
     }
   } catch {}
 
-  const activeUsers = cleanExpiredUsers(merged);
+  return cleanExpiredUsers(merged);
+}
+
+export async function GET() {
+  const session = (await auth()) as (Awaited<ReturnType<typeof auth>> & { discordUserId?: string }) | null;
+  const viewerId = session?.discordUserId ?? null;
+  const activeUsers = await getMergedActiveUsers();
 
   return NextResponse.json({
     ok: true,
+    authenticated: Boolean(viewerId),
     count: activeUsers.length,
-    users: activeUsers,
+    users: sanitizeForViewer(activeUsers, viewerId),
     serverTime: new Date().toISOString(),
   });
 }
 
 export async function POST(request: Request) {
   try {
+    const session = (await auth()) as (Awaited<ReturnType<typeof auth>> & { discordUserId?: string }) | null;
+    const viewerId = session?.discordUserId ?? null;
     const body = (await request.json()) as Partial<PresenceUser>;
-    const userId = String(body.userId || "guest").trim().slice(0, 64);
-    const userName = String(body.userName || "Guest").trim().slice(0, 64);
+
+    // Prefer authenticated session identity to prevent spoofing
+    const userId = viewerId || String(body.userId || "guest").trim().slice(0, 64);
+    const userName = viewerId
+      ? String(session?.user?.name || body.userName || "Member").trim().slice(0, 64)
+      : "Guest";
     const ownerId = process.env.OWNER_DISCORD_ID?.trim() || "853481537404141608";
-    const isBoss = Boolean(
-      body.isBoss ||
-      userId === ownerId ||
-      userName.toLowerCase().includes("nutto8868"),
-    );
+    const isBoss = Boolean(viewerId && viewerId === ownerId);
 
     const entry: PresenceUser = {
       userId,
       userName,
-      avatar: body.avatar ? String(body.avatar).slice(0, 512) : null,
+      avatar: viewerId && (session?.user?.image || body.avatar) ? String(session?.user?.image || body.avatar).slice(0, 512) : null,
       isBoss,
-      guildId: body.guildId ? String(body.guildId).slice(0, 64) : null,
-      guildName: body.guildName ? String(body.guildName).slice(0, 100) : null,
+      guildId: viewerId && body.guildId ? String(body.guildId).slice(0, 64) : null,
+      guildName: viewerId && body.guildName ? String(body.guildName).slice(0, 100) : null,
       activeTab: String(body.activeTab || "Dashboard").slice(0, 40),
       lastSeenAt: Date.now(),
     };
@@ -111,32 +137,16 @@ export async function POST(request: Request) {
       ]);
     } catch {}
 
-    const merged: Record<string, PresenceUser> = {};
-    for (const [id, u] of memoryPresence.entries()) {
-      merged[id] = u;
-    }
-
-    try {
-      const rawAll = await Promise.race([
-        redis.hgetall(PRESENCE_REDIS_KEY),
-        new Promise<Record<string, string>>((_, rej) => setTimeout(() => rej(new Error("timeout")), 1000)),
-      ]);
-      for (const [id, json] of Object.entries(rawAll)) {
-        try {
-          merged[id] = JSON.parse(json) as PresenceUser;
-        } catch {}
-      }
-    } catch {}
-
-    const activeUsers = cleanExpiredUsers(merged);
+    const activeUsers = await getMergedActiveUsers();
 
     return NextResponse.json({
       ok: true,
+      authenticated: Boolean(viewerId),
       count: activeUsers.length,
-      users: activeUsers,
+      users: sanitizeForViewer(activeUsers, viewerId),
       serverTime: new Date().toISOString(),
     });
   } catch {
-    return NextResponse.json({ ok: false, count: 0, users: [] }, { status: 400 });
+    return NextResponse.json({ ok: false, authenticated: false, count: 0, users: [] }, { status: 400 });
   }
 }

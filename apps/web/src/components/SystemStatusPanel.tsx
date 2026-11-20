@@ -34,6 +34,8 @@ export default function SystemStatusPanel({
   compact = false,
 }: SystemStatusPanelProps) {
   const [onlineUsers, setOnlineUsers] = useState<PresenceUser[]>([]);
+  const [onlineCount, setOnlineCount] = useState<number>(0);
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(Boolean(userId));
   const [loading, setLoading] = useState(true);
   const [thaiClock, setThaiClock] = useState<string>("");
 
@@ -62,9 +64,15 @@ export default function SystemStatusPanel({
         cache: "no-store",
       });
       if (res.ok) {
-        const payload = (await res.json()) as { users?: PresenceUser[] };
+        const payload = (await res.json()) as { users?: PresenceUser[]; count?: number; authenticated?: boolean };
         if (Array.isArray(payload.users)) {
           setOnlineUsers(payload.users);
+        }
+        if (typeof payload.count === "number") {
+          setOnlineCount(payload.count);
+        }
+        if (typeof payload.authenticated === "boolean") {
+          setIsAuthenticated(payload.authenticated);
         }
       }
     } catch {
@@ -173,13 +181,17 @@ export default function SystemStatusPanel({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Users size={15} color="#10b981" />
             <strong style={{ fontSize: 13.5, color: "#f3f4f6" }}>
-              ผู้ที่กำลังออนไลน์และใช้งานเว็บอยู่ตอนนี้ ({onlineUsers.length} คน)
+              ผู้ที่กำลังออนไลน์และใช้งานเว็บอยู่ตอนนี้ ({onlineCount || onlineUsers.length} คน)
             </strong>
           </div>
           <span style={{ fontSize: 11.5, color: "#6ee7b7" }}>อัปเดตสดอัตโนมัติทุก 15 วินาที</span>
         </div>
 
-        {onlineUsers.length === 0 ? (
+        {!isAuthenticated ? (
+          <p style={{ fontSize: 12.5, color: "#9ca3af", margin: 0 }}>
+            🔒 เพื่อคุ้มครองความเป็นส่วนตัวตามกฎหมาย PDPA รายชื่อสมาชิกจะแสดงเฉพาะผู้ที่เข้าสู่ระบบแล้วเท่านั้น (ขณะนี้มีผู้ใช้งานออนไลน์ {onlineCount} คน)
+          </p>
+        ) : onlineUsers.length === 0 ? (
           <p style={{ fontSize: 12, color: "#9ca3af", margin: 0 }}>กำลังซิงค์รายชื่อผู้ใช้งานออนไลน์...</p>
         ) : (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
