@@ -13,9 +13,15 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
   const { current, elapsed, durationMs, onSeek } = usePlayer();
   const [result, setResult] = useState<LyricsResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [offsetMs, setOffsetMs] = useState<number>(0);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // Reset offset on track change
+  useEffect(() => {
+    setOffsetMs(0);
+  }, [current?.id]);
 
   // Fetch lyrics whenever current track changes
   useEffect(() => {
@@ -45,6 +51,9 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
     return () => controller.abort();
   }, [current?.id, current?.title, current?.artist, current?.durationMs, durationMs]);
 
+  // Effective elapsed time with manual sync offset compensation
+  const effectiveElapsed = Math.max(0, elapsed + offsetMs);
+
   // Determine the currently active lyric line index based on elapsed ms
   const activeIndex = useMemo(() => {
     const lines = result?.lines ?? [];
@@ -52,14 +61,14 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
 
     let idx = -1;
     for (let i = 0; i < lines.length; i++) {
-      if (elapsed >= lines[i]!.timeMs) {
+      if (effectiveElapsed >= lines[i]!.timeMs) {
         idx = i;
       } else {
         break;
       }
     }
     return idx === -1 ? 0 : idx;
-  }, [result?.lines, elapsed]);
+  }, [result?.lines, effectiveElapsed]);
 
   // Smooth scroll inside the lyrics container so active line stays centered
   useEffect(() => {
@@ -109,6 +118,52 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
       className={`lyrics-scroll-container ${fullScreen ? "lyrics-fullscreen" : ""}`}
       aria-label="เนื้อเพลงซิงก์ตามเวลา"
     >
+      <div className="lyrics-toolbar" aria-label="ปรับความเร็วซิงก์ซับไตเติล">
+        <span className="lyrics-type-badge">
+          {result.status === "synced" ? "SYNCED LYRICS" : "PLAIN LYRICS"}
+        </span>
+        <div className="lyrics-offset-controls">
+          <button
+            type="button"
+            onClick={() => setOffsetMs(o => o - 1000)}
+            title="ขยับซับเร็วขึ้น 1 วินาที (หากเสียงร้องมาช้ากว่าซับ)"
+          >
+            -1s
+          </button>
+          <button
+            type="button"
+            onClick={() => setOffsetMs(o => o - 500)}
+            title="ขยับซับเร็วขึ้น 0.5 วินาที"
+          >
+            -0.5s
+          </button>
+          {offsetMs !== 0 && (
+            <button
+              type="button"
+              className="offset-reset"
+              onClick={() => setOffsetMs(0)}
+              title="รีเซ็ตการปรับแต่งเวลา"
+            >
+              {offsetMs > 0 ? `+${(offsetMs / 1000).toFixed(1)}s` : `${(offsetMs / 1000).toFixed(1)}s`} (Reset)
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setOffsetMs(o => o + 500)}
+            title="ขยับซับช้าลง 0.5 วินาที (หากซับวิ่งล่วงหน้าไปก่อนเสียงร้อง)"
+          >
+            +0.5s
+          </button>
+          <button
+            type="button"
+            onClick={() => setOffsetMs(o => o + 1000)}
+            title="ขยับซับช้าลง 1 วินาที (หากซับวิ่งล่วงหน้าไปก่อนเสียงร้อง)"
+          >
+            +1s
+          </button>
+        </div>
+      </div>
+
       <div className="lyrics-spacer" />
       {result.lines.map((line, index) => {
         const isActive = index === activeIndex;

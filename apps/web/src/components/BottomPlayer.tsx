@@ -217,6 +217,9 @@ export default function BottomPlayer() {
                   onSeek(nextMs);
                 }}
                 onPointerUp={() => setDraggingSeek(null)}
+                onMouseUp={() => setDraggingSeek(null)}
+                onTouchEnd={() => setDraggingSeek(null)}
+                onBlur={() => setDraggingSeek(null)}
                 onKeyUp={() => setDraggingSeek(null)}
               />
             </div>
@@ -362,6 +365,9 @@ export default function BottomPlayer() {
                     onSeek(nextMs);
                   }}
                   onPointerUp={() => setDraggingSeek(null)}
+                  onMouseUp={() => setDraggingSeek(null)}
+                  onTouchEnd={() => setDraggingSeek(null)}
+                  onBlur={() => setDraggingSeek(null)}
                   onKeyUp={() => setDraggingSeek(null)}
                 />
               </div>

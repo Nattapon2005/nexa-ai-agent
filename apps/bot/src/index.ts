@@ -150,6 +150,15 @@ function connect(guildId: string, channelId: string, receive = false): AudioPlay
   let player = players.get(guildId);
   if (!player) {
     player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
+    player.on(AudioPlayerStatus.Playing, () => {
+      const q = queueFor(guildId);
+      const activeRes = activeResources.get(guildId);
+      if (q.state.current && !q.state.paused) {
+        const actualMs = activeRes ? activeRes.playbackDuration : 0;
+        q.state.startedAt = Date.now() - actualMs;
+        void publish(guildId).catch(() => undefined);
+      }
+    });
     player.on(AudioPlayerStatus.Idle, () => {
       terminateStream(guildId);
       const ignored = ignoreIdle.get(guildId) ?? 0;
@@ -1159,14 +1168,19 @@ async function start(guildId: string, track: Track): Promise<void> {
         if (syncTimers.get(guildId) === driftTimer) syncTimers.delete(guildId);
         return;
       }
-      if (q.state.paused || q.state.startedAt == null) return;
+      if (q.state.paused) return;
       const actualMs = resource.playbackDuration;
+      if (q.state.startedAt == null) {
+        q.state.startedAt = Date.now() - actualMs;
+        void publish(guildId).catch(() => undefined);
+        return;
+      }
       const displayedMs = Date.now() - q.state.startedAt;
-      if (Math.abs(actualMs - displayedMs) > 550) {
+      if (Math.abs(actualMs - displayedMs) > 300) {
         q.state.startedAt = Date.now() - actualMs;
         void publish(guildId).catch(() => undefined);
       }
-    }, 2000);
+    }, 1000);
     syncTimers.set(guildId, driftTimer);
 
     try {
