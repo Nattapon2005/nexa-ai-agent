@@ -12,7 +12,7 @@ async function cachedSearch(query:string) {
 }
 export async function GET(request: Request) {
   const query = new URL(request.url).searchParams.get("q") ?? "";
-  if (query.length < 2 || query.length > 120) return NextResponse.json({tracks:[]});
+  if (query.length < 2 || query.length > 500) return NextResponse.json({tracks:[]});
   try { return NextResponse.json({tracks:await cachedSearch(query)}); }
   catch { return NextResponse.json({error:"Search unavailable"},{status:503}); }
 }
