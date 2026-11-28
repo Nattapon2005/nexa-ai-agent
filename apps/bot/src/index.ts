@@ -304,7 +304,10 @@ async function transcodeBufferToOggOpus(audioBuffer: Buffer, _volumePercent: num
   return stdout;
 }
 
-let cachedScClientId = "zptpq4vZZZ4J6VrymLG2ojbWTJeLI0vJ";
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+let cachedScClientId = "zQBXL76oebJv6L1OhUMMtNEmdG6Th0wF";
 let cachedScClientIdExpires = 0;
 
 async function getSoundCloudClientId(signal: AbortSignal, forceRefresh = false): Promise<string> {
@@ -313,12 +316,14 @@ async function getSoundCloudClientId(signal: AbortSignal, forceRefresh = false):
   }
   try {
     const html = await fetch("https://soundcloud.com", {
+      headers: { "User-Agent": BROWSER_UA },
       signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
     }).then(r => r.text());
     const scripts = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)].map(m => m[1]);
-    for (const s of scripts.slice(-4).reverse()) {
+    for (const s of scripts.slice(-6).reverse()) {
       if (!s) continue;
       const js = await fetch(s, {
+        headers: { "User-Agent": BROWSER_UA },
         signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
       }).then(r => r.text());
       const m = js.match(/client_id\s*:\s*"([a-zA-Z0-9]{32})"/) || js.match(/client_id=([a-zA-Z0-9]{32})/);
@@ -358,7 +363,10 @@ type ScCandidate = {
 async function searchSoundCloudCandidates(query: string, clientId: string, signal: AbortSignal): Promise<ScCandidate[]> {
   const searchRes = await fetch(
     `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=10&client_id=${clientId}`,
-    { signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500) },
+    {
+      headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500),
+    },
   );
   if (!searchRes.ok) return [];
   const data = (await searchRes.json()) as { collection?: ScCandidate[] };
@@ -377,7 +385,8 @@ async function streamHlsPlaylistToOpus(
   signal: AbortSignal,
   headers?: Record<string, string>,
 ): Promise<{ stream: Readable; inputType: StreamType } | null> {
-  const masterOrMediaText = await fetch(m3u8Url, { headers, signal }).then(r => (r.ok ? r.text() : ""));
+  const reqHeaders = { "User-Agent": BROWSER_UA, ...(headers ?? {}) };
+  const masterOrMediaText = await fetch(m3u8Url, { headers: reqHeaders, signal }).then(r => (r.ok ? r.text() : ""));
   if (!masterOrMediaText) return null;
 
   let mediaPlaylistText = masterOrMediaText;
@@ -406,7 +415,7 @@ async function streamHlsPlaylistToOpus(
     if (!chosenSubUri) return null;
     const resolvedSubUrl = new URL(chosenSubUri, m3u8Url).toString();
     baseUrl = resolvedSubUrl;
-    mediaPlaylistText = await fetch(resolvedSubUrl, { headers, signal }).then(r => (r.ok ? r.text() : ""));
+    mediaPlaylistText = await fetch(resolvedSubUrl, { headers: reqHeaders, signal }).then(r => (r.ok ? r.text() : ""));
     if (!mediaPlaylistText) return null;
   }
 
@@ -450,7 +459,7 @@ async function streamHlsPlaylistToOpus(
     try {
       const fetchSeg = (seg: HlsSegment) =>
         fetch(seg.url, {
-          headers: { ...(headers ?? {}), ...(seg.range ? { Range: seg.range } : {}) },
+          headers: { ...reqHeaders, ...(seg.range ? { Range: seg.range } : {}) },
           signal,
         })
           .then(r => (r.ok || r.status === 206 ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
@@ -549,7 +558,13 @@ async function fetchSoundCloudFullStream(
 
       const queries = [queryWithArtist];
       if (songOnlyQuery && songOnlyQuery.toLowerCase() !== queryWithArtist.toLowerCase()) {
-        queries.push(`${cleanArtist} ${songOnlyQuery}`.trim());
+        const artistAndSong = `${cleanArtist} ${songOnlyQuery}`.trim();
+        if (artistAndSong.toLowerCase() !== queryWithArtist.toLowerCase()) {
+          queries.push(artistAndSong);
+        }
+        if (songOnlyQuery.toLowerCase() !== artistAndSong.toLowerCase()) {
+          queries.push(songOnlyQuery);
+        }
       }
 
       let batches = await Promise.all(queries.map(q => searchSoundCloudCandidates(q, clientId, signal)));
@@ -595,15 +610,26 @@ async function fetchSoundCloudFullStream(
       scTrackCache.set(cacheKey, cachedMeta);
     }
 
-    const streamMetaRes = await fetch(`${cachedMeta.tcUrl}?client_id=${clientId}`, {
+    let streamMetaRes = await fetch(`${cachedMeta.tcUrl}?client_id=${clientId}`, {
+      headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
       signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
     });
-    if (!streamMetaRes.ok) return null;
+    if (streamMetaRes.status === 401 || streamMetaRes.status === 403) {
+      clientId = await getSoundCloudClientId(signal, true);
+      streamMetaRes = await fetch(`${cachedMeta.tcUrl}?client_id=${clientId}`, {
+        headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+      });
+    }
+    if (!streamMetaRes.ok) {
+      console.warn(`[bot] SoundCloud transcoding metadata HTTP ${streamMetaRes.status} for "${track.title}"`);
+      return null;
+    }
     const { url: mediaUrl } = (await streamMetaRes.json()) as { url?: string };
     if (!mediaUrl) return null;
 
     if (cachedMeta.protocol === "progressive") {
-      const audioRes = await fetch(mediaUrl, { signal });
+      const audioRes = await fetch(mediaUrl, { headers: { "User-Agent": BROWSER_UA }, signal });
       if (!audioRes.ok) return null;
       const buf = Buffer.from(await audioRes.arrayBuffer());
       console.log(`[bot] Playing full-length SoundCloud stream "${cachedMeta.title}" (${Math.round(cachedMeta.duration / 1000)}s)`);
@@ -615,7 +641,10 @@ async function fetchSoundCloudFullStream(
     if (!hlsRes) return null;
     console.log(`[bot] Playing full-length SoundCloud HLS "${cachedMeta.title}" (${Math.round(cachedMeta.duration / 1000)}s)`);
     return { ...hlsRes, durationMs: cachedMeta.duration };
-  } catch {
+  } catch (err) {
+    if (!signal.aborted) {
+      console.warn(`[bot] SoundCloud fallback failed for "${track.title}":`, err instanceof Error ? err.message : err);
+    }
     return null;
   }
 }
@@ -792,32 +821,35 @@ async function fetchDirectYouTubePlayerStream(
           gl: "TH",
         },
       },
-      {
-        name: "TV_EMBEDDED",
-        useCookies: Boolean(cookieAuthHeaders),
-        client: {
-          clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-          clientVersion: "2.0",
-          ...(visitorData ? { visitorData } : {}),
-          hl: "th",
-          gl: "TH",
-        },
-      },
     ];
 
     if (cookieAuthHeaders) {
-      innerTubeClients.push({
-        name: "MWEB_AUTH",
-        useCookies: true,
-        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
-        client: {
-          clientName: "MWEB",
-          clientVersion: "2.20250101.01.00",
-          ...(visitorData ? { visitorData } : {}),
-          hl: "th",
-          gl: "TH",
+      innerTubeClients.push(
+        {
+          name: "TVHTML5_AUTH",
+          useCookies: true,
+          userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+          client: {
+            clientName: "TVHTML5",
+            clientVersion: "7.20250101.00.00",
+            ...(visitorData ? { visitorData } : {}),
+            hl: "th",
+            gl: "TH",
+          },
         },
-      });
+        {
+          name: "MWEB_AUTH",
+          useCookies: true,
+          userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+          client: {
+            clientName: "MWEB",
+            clientVersion: "2.20250101.01.00",
+            ...(visitorData ? { visitorData } : {}),
+            hl: "th",
+            gl: "TH",
+          },
+        },
+      );
     }
 
     type ResolvedCandidate =
@@ -1021,8 +1053,8 @@ async function fetchYtDlpExactStream(
   signal: AbortSignal,
 ): Promise<{ stream: Readable; inputType: StreamType } | null> {
   const cookiesPath = getYtCookiesPath();
-  // Skip slow yt-dlp spawn if Render datacenter IP was just bot-challenged by YouTube and no cookies are configured
-  if (!cookiesPath && (process.platform === "linux" || Date.now() - lastYtCloudIpBlockAt < 120_000)) {
+  // Skip slow yt-dlp spawn only when this server IP was recently bot-challenged by YouTube and no cookies are configured
+  if (!cookiesPath && Date.now() - lastYtCloudIpBlockAt < 120_000) {
     return null;
   }
 
@@ -1034,7 +1066,7 @@ async function fetchYtDlpExactStream(
     "--no-part",
     "--force-ipv4",
     "--js-runtimes", "node",
-    "--extractor-args", cookiesPath ? "youtube:player_client=web,mweb,tv" : "youtube:player_client=ios,android_vr,tv",
+    "--extractor-args", cookiesPath ? "youtube:player_client=web,mweb,tv" : "youtube:player_client=ios,android_vr",
     "--buffer-size", "64K",
     "-f", "bestaudio[acodec=opus][ext=webm]/251/250/249",
     "-o", "-",
@@ -1192,61 +1224,89 @@ async function fetchVerifiedOfficialFallbackStream(
   if (scFull || signal.aborted) return scFull;
 
   // 3. Guaranteed Official Studio Safety Net (Apple iTunes -> Deezer) so Discord always outputs real studio audio!
-  try {
-    const itunesUrl = new URL("https://itunes.apple.com/search");
-    itunesUrl.searchParams.set("term", cleanTitle);
-    itunesUrl.searchParams.set("entity", "song");
-    itunesUrl.searchParams.set("limit", "5");
-    const itunesRes = await fetch(itunesUrl, {
-      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
-    });
-    if (itunesRes.ok) {
-      const data = (await itunesRes.json()) as {
-        results?: Array<{ previewUrl?: string; trackName?: string; artistName?: string }>;
-      };
-      const hit = (data.results ?? []).find(
-        r =>
-          r.previewUrl &&
-          (userAskedVariant || !isUnofficialVariantQuery(r.trackName ?? "")) &&
-          isOfficialPreviewTitleMatch(cleanTitle, r.trackName, r.artistName),
-      );
-      if (hit?.previewUrl) {
-        const audioRes = await fetch(hit.previewUrl, { signal });
-        if (audioRes.ok) {
-          const buf = Buffer.from(await audioRes.arrayBuffer());
-          console.log(`[bot] Playing official Apple iTunes studio fallback for "${hit.trackName}"`);
-          const oggStream = await transcodeBufferToOggOpus(buf, volumePercent, guildId);
-          return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: 30_000 };
-        }
-      }
+  // Build prioritized search terms so collab/session titles (e.g. "Artist A x Artist B - Song [SESSION]") still find the studio release.
+  const hyphenParts = track.title
+    .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+    .split(/[-–—]/)
+    .map(s => s.trim())
+    .filter(s => s.length >= 2);
+  const songOnly = hyphenParts.length >= 2 ? hyphenParts[hyphenParts.length - 1]! : "";
+  const previewTerms = [cleanTitle];
+  if (songOnly) {
+    const artistSong = cleanArtist && !/^youtube$/i.test(cleanArtist) ? `${cleanArtist} ${songOnly}`.trim() : "";
+    if (artistSong && !previewTerms.some(t => t.toLowerCase() === artistSong.toLowerCase())) {
+      previewTerms.push(artistSong);
     }
-  } catch {}
+    if (!previewTerms.some(t => t.toLowerCase() === songOnly.toLowerCase())) {
+      previewTerms.push(songOnly);
+    }
+  }
 
-  try {
-    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(cleanTitle)}&limit=5`, {
-      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
-    });
-    if (dzRes.ok) {
-      const data = (await dzRes.json()) as {
-        data?: Array<{ preview?: string; title?: string; artist?: { name?: string } }>;
-      };
-      const hit = (data.data ?? []).find(
-        r =>
-          r.preview &&
-          (userAskedVariant || !isUnofficialVariantQuery(r.title ?? "")) &&
-          isOfficialPreviewTitleMatch(cleanTitle, r.title, r.artist?.name),
-      );
-      if (hit?.preview) {
-        const audioRes = await fetch(hit.preview, { signal });
-        if (audioRes.ok) {
-          const buf = Buffer.from(await audioRes.arrayBuffer());
-          console.log(`[bot] Playing official Deezer studio fallback for "${hit.title}"`);
-          const oggStream = await transcodeBufferToOggOpus(buf, volumePercent, guildId);
-          return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: 30_000 };
+  for (const term of previewTerms) {
+    if (signal.aborted) return null;
+    try {
+      const itunesUrl = new URL("https://itunes.apple.com/search");
+      itunesUrl.searchParams.set("term", term);
+      itunesUrl.searchParams.set("entity", "song");
+      itunesUrl.searchParams.set("limit", "5");
+      const itunesRes = await fetch(itunesUrl, {
+        headers: { "User-Agent": BROWSER_UA },
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
+      });
+      if (itunesRes.ok) {
+        const data = (await itunesRes.json()) as {
+          results?: Array<{ previewUrl?: string; trackName?: string; artistName?: string }>;
+        };
+        const hit = (data.results ?? []).find(
+          r =>
+            r.previewUrl &&
+            (userAskedVariant || !isUnofficialVariantQuery(r.trackName ?? "")) &&
+            (isOfficialPreviewTitleMatch(term, r.trackName, r.artistName) ||
+              isOfficialPreviewTitleMatch(cleanTitle, r.trackName, r.artistName)),
+        );
+        if (hit?.previewUrl) {
+          const audioRes = await fetch(hit.previewUrl, { headers: { "User-Agent": BROWSER_UA }, signal });
+          if (audioRes.ok) {
+            const buf = Buffer.from(await audioRes.arrayBuffer());
+            console.log(`[bot] Playing official Apple iTunes studio fallback for "${hit.trackName}" (query="${term}")`);
+            const oggStream = await transcodeBufferToOggOpus(buf, volumePercent, guildId);
+            return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: 30_000 };
+          }
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
+
+  for (const term of previewTerms) {
+    if (signal.aborted) return null;
+    try {
+      const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(term)}&limit=5`, {
+        headers: { "User-Agent": BROWSER_UA },
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
+      });
+      if (dzRes.ok) {
+        const data = (await dzRes.json()) as {
+          data?: Array<{ preview?: string; title?: string; artist?: { name?: string } }>;
+        };
+        const hit = (data.data ?? []).find(
+          r =>
+            r.preview &&
+            (userAskedVariant || !isUnofficialVariantQuery(r.title ?? "")) &&
+            (isOfficialPreviewTitleMatch(term, r.title, r.artist?.name) ||
+              isOfficialPreviewTitleMatch(cleanTitle, r.title, r.artist?.name)),
+        );
+        if (hit?.preview) {
+          const audioRes = await fetch(hit.preview, { headers: { "User-Agent": BROWSER_UA }, signal });
+          if (audioRes.ok) {
+            const buf = Buffer.from(await audioRes.arrayBuffer());
+            console.log(`[bot] Playing official Deezer studio fallback for "${hit.title}" (query="${term}")`);
+            const oggStream = await transcodeBufferToOggOpus(buf, volumePercent, guildId);
+            return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: 30_000 };
+          }
+        }
+      }
+    } catch {}
+  }
 
   return null;
 }
@@ -1299,6 +1359,9 @@ async function start(guildId: string, track: Track): Promise<void> {
     }
 
     if (!resolved) {
+      console.error(
+        `[bot] All audio sources failed for "${track.title}" (id=${track.id}, artist="${track.artist}", cookies=${Boolean(getYtCookiesPath())}, ytBlocked=${Date.now() - lastYtCloudIpBlockAt < 120_000})`,
+      );
       throw new Error("ไม่สามารถดึงสตรีมเสียงของเพลงนี้ได้ในขณะนี้ กรุณาลองเลือกเพลงอื่นอีกครั้งครับ");
     }
 

@@ -173,4 +173,39 @@ test("SoundCloud fallback scorer accepts full original tracks (even on unverifie
   );
   assert.ok(thaiOriginal < 85, `expected Thai original song to pass (<85), got ${thaiOriginal}`);
   assert.equal(thaiSpeedUp, 999);
+
+  // Collab session title & Unicode stylized remix check
+  const collabOriginal = scoreSoundCloudCandidate(
+    {
+      title: "อย่ามากกว่าฉันก็พอ_GAVIN:D & Violette Wautier",
+      duration: 226_858,
+      user: { username: "zhaocaicha", verified: false },
+    },
+    "GAVIN:D x Violette Wautier - อย่ามากกว่าฉันก็พอ [IN MY ROOM SESSION]",
+    "GAVIN:D",
+    227_000,
+  );
+  const studioSolo = scoreSoundCloudCandidate(
+    {
+      title: "อย่ามากกว่าฉันก็พอ [Official Visual Audio] - GAVIN D",
+      duration: 242_648,
+      user: { username: "whuduyuduhh", verified: false },
+    },
+    "GAVIN:D x Violette Wautier - อย่ามากกว่าฉันก็พอ [IN MY ROOM SESSION]",
+    "GAVIN:D",
+    227_000,
+  );
+  const stylizedRemix = scoreSoundCloudCandidate(
+    {
+      title: "GAVIN D x Violette Wautier - อย่ามากกว่าฉันก็พอ - 𝙉𝙚𝙬 𝙍𝙚𝙢𝙞𝙭 - 𝙋𝙧𝙞𝙫𝙖𝙩𝙚 𝙁𝙤𝙧",
+      duration: 272_085,
+      user: { username: "d1ez ดิวะ", verified: false },
+    },
+    "GAVIN:D x Violette Wautier - อย่ามากกว่าฉันก็พอ [IN MY ROOM SESSION]",
+    "GAVIN:D",
+    227_000,
+  );
+  assert.ok(collabOriginal < 85, `expected collab original to pass (<85), got ${collabOriginal}`);
+  assert.ok(studioSolo < 85, `expected studio solo to pass (<85), got ${studioSolo}`);
+  assert.equal(stylizedRemix, 999);
 });

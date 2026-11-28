@@ -107,31 +107,41 @@ function cleanSongTitleForLookup(title: string): string {
 async function lookupDurationByTitle(rawTitle: string): Promise<number> {
   const q = cleanSongTitleForLookup(rawTitle);
   if (!q) return 0;
-  try {
-    const itunesUrl = new URL("https://itunes.apple.com/search");
-    itunesUrl.searchParams.set("term", q);
-    itunesUrl.searchParams.set("entity", "song");
-    itunesUrl.searchParams.set("limit", "1");
-    const res = await fetch(itunesUrl, { signal: AbortSignal.timeout(2000) });
-    if (res.ok) {
-      const data = (await res.json()) as { results?: Array<{ trackTimeMillis?: number }> };
-      const ms = Number(data.results?.[0]?.trackTimeMillis ?? 0);
-      if (ms > 0) return ms;
+  const hyphenParts = rawTitle
+    .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+    .split(/[-–—]/)
+    .map(s => s.trim())
+    .filter(s => s.length >= 2);
+  const songOnly = hyphenParts.length >= 2 ? hyphenParts[hyphenParts.length - 1]! : "";
+  const terms = songOnly && songOnly.toLowerCase() !== q.toLowerCase() ? [q, songOnly] : [q];
+
+  for (const term of terms) {
+    try {
+      const itunesUrl = new URL("https://itunes.apple.com/search");
+      itunesUrl.searchParams.set("term", term);
+      itunesUrl.searchParams.set("entity", "song");
+      itunesUrl.searchParams.set("limit", "1");
+      const res = await fetch(itunesUrl, { signal: AbortSignal.timeout(2000) });
+      if (res.ok) {
+        const data = (await res.json()) as { results?: Array<{ trackTimeMillis?: number }> };
+        const ms = Number(data.results?.[0]?.trackTimeMillis ?? 0);
+        if (ms > 0) return ms;
+      }
+    } catch {
+      // try deezer
     }
-  } catch {
-    // try deezer
-  }
-  try {
-    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=1`, {
-      signal: AbortSignal.timeout(2000),
-    });
-    if (dzRes.ok) {
-      const data = (await dzRes.json()) as { data?: Array<{ duration?: number }> };
-      const sec = Number(data.data?.[0]?.duration ?? 0);
-      if (sec > 0) return sec * 1000;
+    try {
+      const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(term)}&limit=1`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (dzRes.ok) {
+        const data = (await dzRes.json()) as { data?: Array<{ duration?: number }> };
+        const sec = Number(data.data?.[0]?.duration ?? 0);
+        if (sec > 0) return sec * 1000;
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
   return 0;
 }
@@ -239,6 +249,7 @@ export type SoundCloudCandidateInput = {
 
 function normalizeScTokensText(text: string): string {
   return text
+    .normalize("NFKD")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .replace(/[_–—-]+/g, " ")
     .toLowerCase();
@@ -267,8 +278,8 @@ export function scoreSoundCloudCandidate(
 
   let penalty = 0;
   if (!hardVariantPattern.test(fullTarget)) {
-    if (hardVariantPattern.test(candidate.title)) return 999;
-    if (hardVariantPattern.test(candidate.user?.username ?? "") && !candidate.user?.verified) return 999;
+    if (hardVariantPattern.test(candTitle)) return 999;
+    if (hardVariantPattern.test(candUser) && !candidate.user?.verified) return 999;
 
     const brackets = candidate.title.toLowerCase().match(/\[(.*?)\]|\((.*?)\)/g) ?? [];
     for (const b of brackets) {
@@ -343,14 +354,33 @@ export function scoreSoundCloudCandidate(
     .filter(Boolean);
   const candFull = `${candTitle} ${candUser} ${candPubArtist}`;
 
+  const titleNoBrackets = targetTitle.replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ");
+  const hyphenParts = titleNoBrackets
+    .split(/[-–—]/)
+    .map(s => s.trim())
+    .filter(s => s.length >= 2);
+  const songPartTokens =
+    hyphenParts.length >= 2
+      ? normalizeScTokensText(hyphenParts[hyphenParts.length - 1]!)
+          .replace(/[^\p{L}\p{N}\s]/gu, " ")
+          .split(/\s+/)
+          .filter(t => t.length >= 2 && !safeIgnore.has(t))
+      : [];
+
   if (titleOnlyTokens.length > 0) {
     let matchedCount = 0;
     for (const tok of titleOnlyTokens) {
       if (candFull.includes(tok)) matchedCount++;
     }
     const recall = matchedCount / titleOnlyTokens.length;
-    if (recall < 0.55) return 999;
-    if (recall < 0.85) penalty += (1 - recall) * 30;
+    const songPartRecall =
+      songPartTokens.length > 0
+        ? songPartTokens.filter(tok => candFull.includes(tok)).length / songPartTokens.length
+        : 0;
+    const artistMatchedForRecall = artistTokens.length === 0 || artistTokens.some(tok => candFull.includes(tok));
+    const effectiveRecall = songPartRecall >= 0.8 && artistMatchedForRecall ? Math.max(recall, songPartRecall) : recall;
+    if (effectiveRecall < 0.55) return 999;
+    if (effectiveRecall < 0.85) penalty += (1 - effectiveRecall) * 30;
   }
 
   if (artistTokens.length > 0) {
@@ -388,37 +418,57 @@ export async function youtubeTrack(id: string): Promise<Track | null> {
   if (cached && cached.durationMs > 0) return { ...cached };
   const url = `https://www.youtube.com/watch?v=${id}`;
 
-  // 1. Direct YouTube InnerTube Player API (ANDROID_VR & VISIONOS race) — exact title, author, and real lengthSeconds
-  const clientProfiles = [
+  // 1. Direct YouTube InnerTube Player API (IOS -> ANDROID_VR -> VISIONOS) — exact title, author, and real lengthSeconds
+  const clientProfiles: Array<{ userAgent?: string; client: Record<string, unknown> }> = [
     {
-      clientName: "ANDROID_VR",
-      clientVersion: "1.60.19",
-      deviceMake: "Oculus",
-      deviceModel: "Quest 3",
-      osName: "Android",
-      osVersion: "12L",
-      androidSdkVersion: 32,
-      hl: "th",
-      gl: "TH",
+      userAgent: "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)",
+      client: {
+        clientName: "IOS",
+        clientVersion: "20.03.02",
+        deviceMake: "Apple",
+        deviceModel: "iPhone16,2",
+        osName: "iPhone",
+        osVersion: "18.2.1.22C161",
+        hl: "th",
+        gl: "TH",
+      },
     },
     {
-      clientName: "VISIONOS",
-      clientVersion: "0.1",
-      deviceMake: "Apple",
-      deviceModel: "RealityDevice14,1",
-      osName: "visionOS",
-      osVersion: "1.0.21N307",
-      hl: "th",
-      gl: "TH",
+      client: {
+        clientName: "ANDROID_VR",
+        clientVersion: "1.60.19",
+        deviceMake: "Oculus",
+        deviceModel: "Quest 3",
+        osName: "Android",
+        osVersion: "12L",
+        androidSdkVersion: 32,
+        hl: "th",
+        gl: "TH",
+      },
+    },
+    {
+      client: {
+        clientName: "VISIONOS",
+        clientVersion: "0.1",
+        deviceMake: "Apple",
+        deviceModel: "RealityDevice14,1",
+        osName: "visionOS",
+        osVersion: "1.0.21N307",
+        hl: "th",
+        gl: "TH",
+      },
     },
   ];
 
-  for (const client of clientProfiles) {
+  for (const profile of clientProfiles) {
     try {
       const ytRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ videoId: id, context: { client }, contentCheckOk: true, racyCheckOk: true }),
+        headers: {
+          "Content-Type": "application/json",
+          ...(profile.userAgent ? { "User-Agent": profile.userAgent } : {}),
+        },
+        body: JSON.stringify({ videoId: id, context: { client: profile.client }, contentCheckOk: true, racyCheckOk: true }),
         signal: AbortSignal.timeout(3000),
       });
       if (ytRes.ok) {
