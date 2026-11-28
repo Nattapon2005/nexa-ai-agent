@@ -149,10 +149,21 @@ function connect(guildId: string, channelId: string, receive = false): AudioPlay
           entersState(connection!, VoiceConnectionStatus.Connecting, 5_000),
         ]);
       } catch {
-        // Reconnect if 24/7 mode is enabled, otherwise destroy cleanly so next play creates a fresh connection
-        if (stay247Guilds.has(guildId)) {
+        const q = queueFor(guildId);
+        const isActivelyPlaying = Boolean(q.state.current && !q.state.paused);
+        // Reconnect automatically if a song is currently playing OR 24/7 mode is enabled
+        if (isActivelyPlaying || stay247Guilds.has(guildId)) {
           try {
-            connection!.rejoin({ channelId, selfMute: false, selfDeaf: !receive });
+            const targetVc = q.state.voiceChannelId ?? channelId;
+            connection!.rejoin({ channelId: targetVc, selfMute: false, selfDeaf: !receive });
+            await entersState(connection!, VoiceConnectionStatus.Ready, 10_000);
+            const activePlayer = players.get(guildId);
+            if (activePlayer) {
+              connection!.subscribe(activePlayer);
+              if (activePlayer.state.status === AudioPlayerStatus.AutoPaused && !q.state.paused) {
+                activePlayer.unpause();
+              }
+            }
             return;
           } catch {}
         }
@@ -175,11 +186,30 @@ function connect(guildId: string, channelId: string, receive = false): AudioPlay
       }
     });
     player.on(AudioPlayerStatus.Idle, () => {
+      const finishedRes = activeResources.get(guildId);
+      const playedMs = finishedRes?.playbackDuration ?? 0;
       terminateStream(guildId);
       const ignored = ignoreIdle.get(guildId) ?? 0;
       if (ignored > 0) { ignoreIdle.set(guildId, ignored - 1); return; }
       const q = queueFor(guildId);
-      if (!q.state.current || q.state.paused) return;
+      const current = q.state.current;
+      if (!current || q.state.paused) return;
+
+      // Detect premature mid-song stream EOF (>30s short on full-length tracks) and auto-recover once
+      if (current.durationMs >= 60_000 && playedMs > 1_000 && playedMs < current.durationMs - 30_000) {
+        const prevRetry = trackRetryCount.get(guildId);
+        const nextRetry = prevRetry?.trackId === current.id ? prevRetry.count + 1 : 1;
+        if (nextRetry <= 1) {
+          trackRetryCount.set(guildId, { trackId: current.id, count: nextRetry });
+          console.warn(
+            `[bot] Stream ended prematurely for "${current.title}" at ${Math.round(playedMs / 1000)}s / ${Math.round(current.durationMs / 1000)}s — auto-recovering`,
+          );
+          void serialized(guildId, async () => { await start(guildId, current); }).catch(console.error);
+          return;
+        }
+      }
+
+      trackRetryCount.delete(guildId);
       void serialized(guildId, async () => { await advance(guildId, "ended"); }).catch(console.error);
     });
     player.on("error", error => {
@@ -457,13 +487,32 @@ async function streamHlsPlaylistToOpus(
 
   void (async () => {
     try {
-      const fetchSeg = (seg: HlsSegment) =>
-        fetch(seg.url, {
-          headers: { ...reqHeaders, ...(seg.range ? { Range: seg.range } : {}) },
-          signal,
-        })
-          .then(r => (r.ok || r.status === 206 ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
-          .then(b => Buffer.from(b));
+      const fetchSeg = async (seg: HlsSegment): Promise<Buffer> => {
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+          const segCtrl = new AbortController();
+          const segTimer = setTimeout(() => segCtrl.abort(), 10_000);
+          const onParentAbort = () => segCtrl.abort();
+          signal.addEventListener("abort", onParentAbort, { once: true });
+          try {
+            const r = await fetch(seg.url, {
+              headers: { ...reqHeaders, ...(seg.range ? { Range: seg.range } : {}) },
+              signal: segCtrl.signal,
+            });
+            if (!r.ok && r.status !== 206) throw new Error(`HTTP ${r.status}`);
+            const ab = await r.arrayBuffer();
+            return Buffer.from(ab);
+          } catch (err) {
+            lastErr = err;
+            if (signal.aborted) break;
+            await new Promise(res => setTimeout(res, 250 * (attempt + 1)));
+          } finally {
+            clearTimeout(segTimer);
+            signal.removeEventListener("abort", onParentAbort);
+          }
+        }
+        throw lastErr ?? new Error("HLS segment fetch failed");
+      };
 
       const firstCount = Math.min(2, segments.length);
       const firstBuffers = await Promise.all(segments.slice(0, firstCount).map(fetchSeg));
@@ -472,20 +521,26 @@ async function streamHlsPlaylistToOpus(
         stdin.write(buf);
       }
 
-      const batchSize = 4;
+      // Eagerly prefetch remaining HLS segments in batches of 6 before short-lived CDN URLs expire
+      const prefetched: Buffer[] = [];
+      const batchSize = 6;
       for (let i = firstCount; i < segments.length; i += batchSize) {
         if (signal.aborted || child.killed) break;
         const batch = segments.slice(i, i + batchSize);
         const buffers = await Promise.all(batch.map(fetchSeg));
-        for (const buf of buffers) {
-          if (signal.aborted || child.killed) break;
-          if (!stdin.write(buf)) {
-            await new Promise<void>(r => stdin.once("drain", r));
-          }
+        prefetched.push(...buffers);
+      }
+
+      for (const buf of prefetched) {
+        if (signal.aborted || child.killed) break;
+        if (!stdin.write(buf)) {
+          await new Promise<void>(r => stdin.once("drain", r));
         }
       }
-    } catch {
-      // stream aborted or completed
+    } catch (err) {
+      if (!signal.aborted) {
+        console.warn("[bot] HLS segment stream interrupted:", err instanceof Error ? err.message : err);
+      }
     } finally {
       try { stdin.end(); } catch {}
     }
@@ -656,30 +711,74 @@ async function streamUrlToOggOpus(
   headers?: Record<string, string>,
 ): Promise<{ stream: Readable; inputType: StreamType } | null> {
   const reqHeaders = { "User-Agent": BROWSER_UA, ...(headers ?? {}) };
-  const res = await fetch(audioUrl, {
-    headers: reqHeaders,
-    signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(12_000)]) : signal,
-  });
-  if (!res.ok || !res.body) return null;
+
+  // IMPORTANT: Only apply a timeout to the initial HTTP connection/headers, NEVER to the ongoing audio body stream!
+  const connectCtrl = new AbortController();
+  const connectTimer = setTimeout(() => connectCtrl.abort(), 10_000);
+  const onParentAbort = () => connectCtrl.abort();
+  signal.addEventListener("abort", onParentAbort);
+
+  let res: Response;
+  try {
+    res = await fetch(audioUrl, { headers: reqHeaders, signal: connectCtrl.signal });
+  } catch {
+    clearTimeout(connectTimer);
+    signal.removeEventListener("abort", onParentAbort);
+    return null;
+  }
+  clearTimeout(connectTimer);
+  if (!res.ok || !res.body) {
+    signal.removeEventListener("abort", onParentAbort);
+    return null;
+  }
+
+  const totalBytes = Number(res.headers.get("content-length") ?? 0);
+  const acceptsRanges = (res.headers.get("accept-ranges") ?? "").toLowerCase().includes("bytes") || res.status === 206;
 
   const { stdin, stdout, child } = createLiveOpusTranscoder(guildId);
-  const reader = res.body.getReader();
 
   void (async () => {
+    let bytesRead = 0;
+    let currentBody: ReadableStream<Uint8Array> | null = res.body;
+    let resumeAttempts = 0;
     try {
-      while (!signal.aborted && !child.killed) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          if (!stdin.write(Buffer.from(value))) {
-            await new Promise<void>(r => stdin.once("drain", r));
+      while (currentBody && !signal.aborted && !child.killed) {
+        const reader = currentBody.getReader();
+        try {
+          while (!signal.aborted && !child.killed) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              bytesRead += value.byteLength;
+              if (!stdin.write(Buffer.from(value))) {
+                await new Promise<void>(r => stdin.once("drain", r));
+              }
+            }
           }
+          currentBody = null;
+        } catch {
+          try { reader.releaseLock(); } catch {}
+          if (signal.aborted || child.killed) break;
+          // Auto-resume via HTTP Range if CDN reset TCP mid-song
+          if (acceptsRanges && bytesRead > 0 && (totalBytes === 0 || bytesRead < totalBytes) && resumeAttempts < 3) {
+            resumeAttempts++;
+            await new Promise(r => setTimeout(r, 300 * resumeAttempts));
+            const resumeRes = await fetch(audioUrl, {
+              headers: { ...reqHeaders, Range: `bytes=${bytesRead}-` },
+              signal: connectCtrl.signal,
+            }).catch(() => null);
+            if (resumeRes && resumeRes.status === 206 && resumeRes.body) {
+              currentBody = resumeRes.body;
+              continue;
+            }
+          }
+          break;
+        } finally {
+          try { reader.releaseLock(); } catch {}
         }
       }
-    } catch {
-      // stream aborted or ended
     } finally {
-      try { reader.releaseLock(); } catch {}
+      signal.removeEventListener("abort", onParentAbort);
       try { stdin.end(); } catch {}
     }
   })();
@@ -1025,11 +1124,11 @@ function createRangedWebmOpusStream(
       while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
         const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
         let buf: Buffer | null = null;
-        for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+        for (let attempt = 0; attempt < 5 && !signal.aborted; attempt++) {
           try {
             const chunkSignal = AbortSignal.any
-              ? AbortSignal.any([signal, AbortSignal.timeout(8_000)])
-              : AbortSignal.timeout(8_000);
+              ? AbortSignal.any([signal, AbortSignal.timeout(12_000)])
+              : AbortSignal.timeout(12_000);
             const r = await fetch(chosenUrl, {
               headers: { ...(headers ?? {}), Range: `bytes=${offset}-${end}` },
               signal: chunkSignal,
@@ -1040,10 +1139,16 @@ function createRangedWebmOpusStream(
             }
           } catch {
             if (signal.aborted) break;
-            await new Promise(res => setTimeout(res, 200 * (attempt + 1)));
+            await new Promise(res => setTimeout(res, 300 * (attempt + 1)));
           }
         }
-        if (!buf || !buf.length) break;
+        if (!buf || !buf.length) {
+          if (!signal.aborted && totalLen > 0 && offset < totalLen - 32_768) {
+            pass.destroy(new Error(`WebM range stream interrupted at ${offset}/${totalLen}`));
+            return;
+          }
+          break;
+        }
         offset += buf.length;
         if (!pass.write(buf)) {
           await new Promise<void>(res => pass.once("drain", res));
@@ -1053,7 +1158,7 @@ function createRangedWebmOpusStream(
     } catch {
       // stream aborted or completed
     } finally {
-      pass.end();
+      if (!pass.destroyed) pass.end();
     }
   })();
 
