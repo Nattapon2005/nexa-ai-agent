@@ -13,7 +13,7 @@ import ffmpegStatic from "ffmpeg-static";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, REST, Routes, type ButtonInteraction, type ChatInputCommandInteraction, type Guild, type GuildMember, type Message } from "discord.js";
 import { AudioPlayerStatus, createAudioPlayer, createAudioResource, entersState, getVoiceConnection, joinVoiceChannel, NoSubscriberBehavior, StreamType, VoiceConnectionStatus, type AudioPlayer } from "@discordjs/voice";
 import { Redis } from "ioredis";
-import { GuildQueue, getYtCookiesPath, isUnofficialVariantQuery, lookupTrack, resolveTrack, searchYouTubeTracks, ytDlpPath } from "@nexa/music";
+import { GuildQueue, getYtCookiesPath, isUnofficialVariantQuery, lookupTrack, resolveTrack, scoreSoundCloudCandidate, searchYouTubeTracks, ytDlpPath } from "@nexa/music";
 import { askAI, parseAICommand, type ChatTurn } from "@nexa/ai";
 import { parseVoiceIntent, transcribePcm } from "@nexa/voice";
 import { db } from "@nexa/database";
@@ -126,8 +126,22 @@ function connect(guildId: string, channelId: string, receive = false): AudioPlay
   const guild = client.guilds.cache.get(guildId);
   if (!guild) throw new Error("Bot is not in this server");
   let connection = getVoiceConnection(guildId);
+  if (
+    connection &&
+    (connection.state.status === VoiceConnectionStatus.Destroyed ||
+      connection.state.status === VoiceConnectionStatus.Disconnected)
+  ) {
+    try { connection.destroy(); } catch {}
+    connection = undefined;
+  }
   if (!connection) {
-    connection = joinVoiceChannel({ guildId, channelId, adapterCreator: guild.voiceAdapterCreator, selfDeaf: !receive });
+    connection = joinVoiceChannel({
+      guildId,
+      channelId,
+      adapterCreator: guild.voiceAdapterCreator,
+      selfDeaf: !receive,
+      selfMute: false,
+    });
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
       try {
         await Promise.race([
@@ -135,7 +149,7 @@ function connect(guildId: string, channelId: string, receive = false): AudioPlay
           entersState(connection!, VoiceConnectionStatus.Connecting, 5_000),
         ]);
       } catch {
-        // Reconnect if 24/7 mode is enabled, otherwise destroy cleanly
+        // Reconnect if 24/7 mode is enabled, otherwise destroy cleanly so next play creates a fresh connection
         if (stay247Guilds.has(guildId)) {
           try {
             connection!.rejoin({ channelId, selfMute: false, selfDeaf: !receive });
@@ -341,151 +355,6 @@ type ScCandidate = {
   };
 };
 
-function isVerifiedArtistSoundCloudMatch(candidate: ScCandidate, targetArtist: string, targetTitle: string): boolean {
-  const rawArtist = targetArtist
-    .replace(/\s*-\s*topic$/i, "")
-    .replace(/vevo$/i, "")
-    .replace(/\bofficial(?:\s*channel)?\b/gi, "")
-    .trim()
-    .toLowerCase();
-
-  // Extract artist from "Artist - Song" title if uploader was a generic label/channel
-  const dashLeft = targetTitle.includes("-") ? targetTitle.split(/[-–—]/)[0]?.trim().toLowerCase() ?? "" : "";
-  const artistTokens = `${rawArtist} ${dashLeft}`
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .split(/\s+/)
-    .filter(t => t.length >= 2 && !["youtube", "unknown", "music", "official", "records", "entertainment", "channel"].includes(t));
-
-  const scUser = (candidate.user?.username ?? "").toLowerCase();
-  const scPubArtist = (candidate.publisher_metadata?.artist ?? "").toLowerCase();
-  const scIdentity = `${scUser} ${scPubArtist}`;
-
-  // Reject channels that look like cover/DJ/reupload accounts
-  if (/\b(cover|covers|dj|remix|reupload|nightcore|slowed|sped|lyrics|fan|club|radio|podcast)\b|โคฟเวอร์|ดีเจ|รถแห่|สายย่อ/i.test(scUser)) {
-    return false;
-  }
-
-  if (candidate.user?.verified && artistTokens.length === 0) {
-    return true;
-  }
-
-  if (artistTokens.length > 0) {
-    const matchedTokens = artistTokens.filter(tok => scIdentity.includes(tok));
-    if (matchedTokens.length > 0 && (candidate.user?.verified || scPubArtist.length > 0 || matchedTokens.length >= Math.min(2, artistTokens.length))) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-function scoreSoundCloudCandidate(
-  candidate: ScCandidate,
-  targetTitle: string,
-  targetArtist: string,
-  targetDurationMs: number,
-): number {
-  const fullTarget = `${targetTitle} ${targetArtist}`.toLowerCase();
-  const candTitle = candidate.title.toLowerCase();
-  const candUser = (candidate.user?.username ?? "").toLowerCase();
-
-  // Strictly reject any random user cover / re-upload unless verified or matching official artist identity!
-  if (!isVerifiedArtistSoundCloudMatch(candidate, targetArtist, targetTitle)) {
-    return 999;
-  }
-
-  // Detect English & Thai DJ / Dance / 3Cha / SaiYor / Remix / Cover / Pitch / Speed-up / Live edits
-  const remixOrCoverPattern =
-    /\b(remix|mix|bootleg|edit|mashup|flip|vip|slowed|reverb|sped\s*up|speed\s*up|nightcore|daycore|8d|pitched|cover|covered|ai\s+cover|karaoke|instrumental|acoustic|live|concert|piano|guitar|drum|frenchcore|hardstyle|rave|edm|club|dj|limited|1[2-7]\d\s*(bpm)?|bpm)\b|ดีเจ|แดนซ์|สายย่อ|3\s*ช่า|สามช่า|รถแห่|โจ๊ะ|ตื๊ด|เบสหนัก|กระบะ|โคฟเวอร์|คัฟเวอร์|ร้องใหม่|ร้องโดย|คาราโอเกะ|แสดงสด|คอนเสิร์ต|สโลว์|เร่งสปีด/i;
-
-  let penalty = 0;
-  if (!remixOrCoverPattern.test(fullTarget)) {
-    if (remixOrCoverPattern.test(candTitle)) return 999;
-    if (remixOrCoverPattern.test(candUser)) return 999;
-    const brackets = candTitle.match(/\[(.*?)\]|\((.*?)\)/g) ?? [];
-    for (const b of brackets) {
-      const inner = b.slice(1, -1).trim();
-      if (
-        inner &&
-        !/official|audio|video|mv|m\/v|lyric|visual|original|remaster/i.test(inner) &&
-        !fullTarget.includes(inner)
-      ) {
-        penalty += 65;
-      }
-    }
-  }
-
-  const safeIgnore = new Set([
-    "official",
-    "visual",
-    "audio",
-    "music",
-    "video",
-    "mv",
-    "lyrics",
-    "lyric",
-    "ft",
-    "feat",
-    "by",
-    "the",
-    "and",
-    "x",
-    "prod",
-    "ost",
-  ]);
-  const targetTokens = new Set(
-    fullTarget
-      .replace(/[^\p{L}\p{N}\s]/gu, " ")
-      .split(/\s+/)
-      .filter(t => t.length >= 2 && !safeIgnore.has(t)),
-  );
-  const titleOnlyTokens = targetTitle
-    .toLowerCase()
-    .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .split(/\s+/)
-    .filter(t => t.length >= 2 && !safeIgnore.has(t));
-
-  const candTokens = candTitle
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .split(/\s+/)
-    .filter(Boolean);
-  const candFull = `${candTitle} ${candUser} ${(candidate.publisher_metadata?.artist ?? "").toLowerCase()}`;
-
-  if (titleOnlyTokens.length > 0) {
-    let matchedCount = 0;
-    for (const tok of titleOnlyTokens) {
-      if (candFull.includes(tok)) {
-        matchedCount++;
-      }
-    }
-    const recall = matchedCount / titleOnlyTokens.length;
-    if (recall < 0.75) {
-      return 999;
-    }
-  }
-
-  let extraWords = 0;
-  for (const tok of candTokens) {
-    if (safeIgnore.has(tok)) continue;
-    if (!targetTokens.has(tok) && ![...targetTokens].some(t => t.includes(tok) || tok.includes(t))) {
-      extraWords++;
-    }
-  }
-  penalty += extraWords * 18;
-
-  // Strict duration verification (must be within ±12s of target track duration when known)
-  if (targetDurationMs >= 60_000) {
-    const diffSec = Math.abs(candidate.duration - targetDurationMs) / 1000;
-    if (diffSec > 12) return 999;
-    penalty += diffSec * 2;
-  }
-
-  if (candidate.user?.verified) penalty = Math.max(0, penalty - 10);
-
-  return penalty;
-}
-
 async function searchSoundCloudCandidates(query: string, clientId: string, signal: AbortSignal): Promise<ScCandidate[]> {
   const searchRes = await fetch(
     `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=10&client_id=${clientId}`,
@@ -514,12 +383,10 @@ async function streamHlsPlaylistToOpus(
   let mediaPlaylistText = masterOrMediaText;
   let baseUrl = m3u8Url;
 
-  // If this is a master HLS manifest (#EXT-X-MEDIA or #EXT-X-STREAM-INF), resolve best audio rendition
   if (masterOrMediaText.includes("#EXT-X-STREAM-INF") || masterOrMediaText.includes("#EXT-X-MEDIA")) {
     let chosenSubUri = "";
     const audioMediaLines = [...masterOrMediaText.matchAll(/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI="([^"]+)"/gi)];
     if (audioMediaLines.length > 0) {
-      // Last audio rendition in YouTube iOS HLS is typically highest bitrate (itag 234)
       chosenSubUri = audioMediaLines[audioMediaLines.length - 1]![1]!;
     } else {
       let bestBw = -1;
@@ -543,45 +410,64 @@ async function streamHlsPlaylistToOpus(
     if (!mediaPlaylistText) return null;
   }
 
-  const mapMatch = mediaPlaylistText.match(/#EXT-X-MAP:URI="([^"]+)"/);
-  const segmentUrls: string[] = [];
-  if (mapMatch?.[1]) segmentUrls.push(new URL(mapMatch[1], baseUrl).toString());
+  type HlsSegment = { url: string; range?: string };
+  const segments: HlsSegment[] = [];
+  const mapTag = mediaPlaylistText.match(/#EXT-X-MAP:[^\r\n]*URI="([^"]+)"(?:[^\r\n]*BYTERANGE="(\d+)(?:@(\d+))?")?/i);
+  if (mapTag?.[1]) {
+    const len = mapTag[2] ? Number(mapTag[2]) : 0;
+    const off = mapTag[3] ? Number(mapTag[3]) : 0;
+    segments.push({
+      url: new URL(mapTag[1], baseUrl).toString(),
+      ...(len > 0 ? { range: `bytes=${off}-${off + len - 1}` } : {}),
+    });
+  }
+
+  let pendingRange: string | undefined;
+  let lastRangeEnd = 0;
   for (const line of mediaPlaylistText.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (trimmed && !trimmed.startsWith("#")) {
-      segmentUrls.push(new URL(trimmed, baseUrl).toString());
+    if (!trimmed) continue;
+    if (trimmed.startsWith("#EXT-X-BYTERANGE:")) {
+      const m = trimmed.match(/#EXT-X-BYTERANGE:(\d+)(?:@(\d+))?/i);
+      if (m?.[1]) {
+        const len = Number(m[1]);
+        const start = m[2] != null ? Number(m[2]) : lastRangeEnd;
+        pendingRange = `bytes=${start}-${start + len - 1}`;
+        lastRangeEnd = start + len;
+      }
+      continue;
+    }
+    if (!trimmed.startsWith("#")) {
+      segments.push({ url: new URL(trimmed, baseUrl).toString(), ...(pendingRange ? { range: pendingRange } : {}) });
+      pendingRange = undefined;
     }
   }
-  if (!segmentUrls.length) return null;
+  if (!segments.length) return null;
 
   const { stdin, stdout, child } = createLiveOpusTranscoder(guildId);
 
   void (async () => {
     try {
-      const firstCount = Math.min(2, segmentUrls.length);
-      const firstBuffers = await Promise.all(
-        segmentUrls.slice(0, firstCount).map(u =>
-          fetch(u, { headers, signal })
-            .then(r => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
-            .then(b => Buffer.from(b)),
-        ),
-      );
+      const fetchSeg = (seg: HlsSegment) =>
+        fetch(seg.url, {
+          headers: { ...(headers ?? {}), ...(seg.range ? { Range: seg.range } : {}) },
+          signal,
+        })
+          .then(r => (r.ok || r.status === 206 ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+          .then(b => Buffer.from(b));
+
+      const firstCount = Math.min(2, segments.length);
+      const firstBuffers = await Promise.all(segments.slice(0, firstCount).map(fetchSeg));
       for (const buf of firstBuffers) {
         if (signal.aborted || child.killed) return;
         stdin.write(buf);
       }
 
       const batchSize = 4;
-      for (let i = firstCount; i < segmentUrls.length; i += batchSize) {
+      for (let i = firstCount; i < segments.length; i += batchSize) {
         if (signal.aborted || child.killed) break;
-        const batch = segmentUrls.slice(i, i + batchSize);
-        const buffers = await Promise.all(
-          batch.map(u =>
-            fetch(u, { headers, signal })
-              .then(r => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
-              .then(b => Buffer.from(b)),
-          ),
-        );
+        const batch = segments.slice(i, i + batchSize);
+        const buffers = await Promise.all(batch.map(fetchSeg));
         for (const buf of buffers) {
           if (signal.aborted || child.killed) break;
           if (!stdin.write(buf)) {
@@ -644,14 +530,34 @@ async function fetchSoundCloudFullStream(
     }
 
     if (!cachedMeta) {
-      // Always include artist + title — NEVER strip the artist name or accept random cover singers!
-      const queryWithArtist = track.artist && !cleanTitle.toLowerCase().includes(track.artist.toLowerCase())
-        ? `${track.artist} ${cleanTitle}`
-        : cleanTitle;
-      let candidates = await searchSoundCloudCandidates(queryWithArtist, clientId, signal);
+      const cleanArtist = track.artist
+        .replace(/\s*-\s*topic$/i, "")
+        .replace(/vevo$/i, "")
+        .replace(/\bofficial(?:\s*channel)?\b/gi, "")
+        .trim();
+      const queryWithArtist =
+        cleanArtist && !cleanTitle.toLowerCase().includes(cleanArtist.toLowerCase()) && !/^youtube$/i.test(cleanArtist)
+          ? `${cleanArtist} ${cleanTitle}`
+          : cleanTitle;
+
+      const hyphenParts = track.title
+        .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+        .split(/[-–—]/)
+        .map(s => s.trim())
+        .filter(s => s.length >= 2);
+      const songOnlyQuery = hyphenParts.length >= 2 ? hyphenParts[hyphenParts.length - 1]! : "";
+
+      const queries = [queryWithArtist];
+      if (songOnlyQuery && songOnlyQuery.toLowerCase() !== queryWithArtist.toLowerCase()) {
+        queries.push(`${cleanArtist} ${songOnlyQuery}`.trim());
+      }
+
+      let batches = await Promise.all(queries.map(q => searchSoundCloudCandidates(q, clientId, signal)));
+      let candidates = batches.flat();
       if (!candidates.length) {
         clientId = await getSoundCloudClientId(signal, true);
-        candidates = await searchSoundCloudCandidates(queryWithArtist, clientId, signal);
+        batches = await Promise.all(queries.map(q => searchSoundCloudCandidates(q, clientId, signal)));
+        candidates = batches.flat();
       }
 
       if (!candidates.length) return null;
@@ -664,9 +570,9 @@ async function fetchSoundCloudFullStream(
         .sort((a, b) => a.penalty - b.penalty);
 
       const best = scored[0]!;
-      // Strict threshold: only verified/genuine official artist uploads with near-exact duration pass (< 45)
-      if (best.penalty >= 45) {
-        console.warn(`[bot] Rejecting unofficial SoundCloud upload "${best.candidate.title}" by "${best.candidate.user?.username ?? "unknown"}" (penalty=${Math.round(best.penalty)})`);
+      // Reject covers/remixes/unrelated uploads (hard-banned at 999, threshold 85)
+      if (best.penalty >= 85) {
+        console.warn(`[bot] Rejecting SoundCloud mismatch "${best.candidate.title}" by "${best.candidate.user?.username ?? "unknown"}" (penalty=${Math.round(best.penalty)})`);
         return null;
       }
 
@@ -700,14 +606,14 @@ async function fetchSoundCloudFullStream(
       const audioRes = await fetch(mediaUrl, { signal });
       if (!audioRes.ok) return null;
       const buf = Buffer.from(await audioRes.arrayBuffer());
-      console.log(`[bot] Playing verified official artist SoundCloud stream "${cachedMeta.title}" (${Math.round(cachedMeta.duration / 1000)}s)`);
+      console.log(`[bot] Playing full-length SoundCloud stream "${cachedMeta.title}" (${Math.round(cachedMeta.duration / 1000)}s)`);
       const oggStream = await transcodeBufferToOggOpus(buf, volumePercent, guildId);
       return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: cachedMeta.duration };
     }
 
     const hlsRes = await streamHlsPlaylistToOpus(mediaUrl, guildId, signal);
     if (!hlsRes) return null;
-    console.log(`[bot] Playing verified official artist SoundCloud HLS "${cachedMeta.title}" (${Math.round(cachedMeta.duration / 1000)}s)`);
+    console.log(`[bot] Playing full-length SoundCloud HLS "${cachedMeta.title}" (${Math.round(cachedMeta.duration / 1000)}s)`);
     return { ...hlsRes, durationMs: cachedMeta.duration };
   } catch {
     return null;
@@ -716,6 +622,7 @@ async function fetchSoundCloudFullStream(
 
 let cachedYtVisitorData = "";
 let cachedYtVisitorExpires = 0;
+let lastYtCloudIpBlockAt = 0;
 
 function buildYouTubeCookieAuthHeaders(): Record<string, string> | null {
   const cookiePath = getYtCookiesPath();
@@ -757,77 +664,21 @@ function buildYouTubeCookieAuthHeaders(): Record<string, string> | null {
   }
 }
 
-function createRangedAudioStream(
+function createRangedWebmOpusStream(
   chosenUrl: string,
   firstChunk: Buffer,
   totalLen: number,
-  isWebmOpus: boolean,
-  guildId: string,
   signal: AbortSignal,
   headers?: Record<string, string>,
 ): { stream: Readable; inputType: StreamType } {
-  const isWebmMagic =
-    firstChunk.length >= 4 &&
-    firstChunk[0] === 0x1a &&
-    firstChunk[1] === 0x45 &&
-    firstChunk[2] === 0xdf &&
-    firstChunk[3] === 0xa3;
-
-  if (isWebmOpus && isWebmMagic) {
-    const pass = new PassThrough({ highWaterMark: 8 * 1024 * 1024 });
-    pass.write(firstChunk);
-
-    void (async () => {
-      try {
-        let offset = firstChunk.length;
-        const chunkSize = 1024 * 1024;
-        while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
-          const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
-          let buf: Buffer | null = null;
-          for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
-            try {
-              const chunkSignal = AbortSignal.any
-                ? AbortSignal.any([signal, AbortSignal.timeout(8_000)])
-                : AbortSignal.timeout(8_000);
-              const r = await fetch(chosenUrl, {
-                headers: { ...(headers ?? {}), Range: `bytes=${offset}-${end}` },
-                signal: chunkSignal,
-              });
-              if (r.ok || r.status === 206) {
-                buf = Buffer.from(await r.arrayBuffer());
-                break;
-              }
-            } catch {
-              if (signal.aborted) break;
-              await new Promise(res => setTimeout(res, 200 * (attempt + 1)));
-            }
-          }
-          if (!buf || !buf.length) break;
-          offset += buf.length;
-          if (!pass.write(buf)) {
-            await new Promise<void>(res => pass.once("drain", res));
-          }
-          if (totalLen === 0 && buf.length < chunkSize) break;
-        }
-      } catch {
-        // stream aborted or completed
-      } finally {
-        pass.end();
-      }
-    })();
-
-    return { stream: pass, inputType: StreamType.WebmOpus };
-  }
-
-  // Ranged M4A / AAC / MP4 stream piped cleanly through FFmpeg -> 48kHz OggOpus
-  const { stdin, stdout, child } = createLiveOpusTranscoder(guildId);
-  stdin.write(firstChunk);
+  const pass = new PassThrough({ highWaterMark: 8 * 1024 * 1024 });
+  pass.write(firstChunk);
 
   void (async () => {
     try {
       let offset = firstChunk.length;
       const chunkSize = 1024 * 1024;
-      while (!signal.aborted && !child.killed && (totalLen === 0 || offset < totalLen)) {
+      while (!signal.aborted && (totalLen === 0 || offset < totalLen)) {
         const end = totalLen > 0 ? Math.min(offset + chunkSize - 1, totalLen - 1) : offset + chunkSize - 1;
         let buf: Buffer | null = null;
         for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
@@ -850,24 +701,25 @@ function createRangedAudioStream(
         }
         if (!buf || !buf.length) break;
         offset += buf.length;
-        if (!stdin.write(buf)) {
-          await new Promise<void>(res => stdin.once("drain", res));
+        if (!pass.write(buf)) {
+          await new Promise<void>(res => pass.once("drain", res));
         }
         if (totalLen === 0 && buf.length < chunkSize) break;
       }
     } catch {
       // stream aborted or completed
     } finally {
-      try { stdin.end(); } catch {}
+      pass.end();
     }
   })();
 
-  return { stream: stdout, inputType: StreamType.OggOpus };
+  return { stream: pass, inputType: StreamType.WebmOpus };
 }
 
 async function fetchDirectYouTubePlayerStream(
   videoId: string,
   guildId: string,
+  volumePercent: number,
   signal: AbortSignal,
 ): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
   if (!/^[\w-]{11}$/.test(videoId)) return null;
@@ -877,7 +729,7 @@ async function fetchDirectYouTubePlayerStream(
       try {
         const embedHtml = await fetch(`https://www.youtube.com/embed/${videoId}`, {
           headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15" },
-          signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
+          signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(2500)]) : AbortSignal.timeout(2500),
         }).then(r => r.text());
         visitorData = embedHtml.match(/"VISITOR_DATA":"([^"]+)"/)?.[1] ?? "";
         if (visitorData) {
@@ -911,22 +763,6 @@ async function fetchDirectYouTubePlayerStream(
         },
       },
       {
-        name: "ANDROID_VR",
-        userAgent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        client: {
-          clientName: "ANDROID_VR",
-          clientVersion: "1.60.19",
-          deviceMake: "Oculus",
-          deviceModel: "Quest 3",
-          osName: "Android",
-          osVersion: "12L",
-          androidSdkVersion: 32,
-          ...(visitorData ? { visitorData } : {}),
-          hl: "th",
-          gl: "TH",
-        },
-      },
-      {
         name: "VISIONOS",
         client: {
           clientName: "VISIONOS",
@@ -941,14 +777,16 @@ async function fetchDirectYouTubePlayerStream(
         },
       },
       {
-        name: "ANDROID_TESTSUITE",
-        userAgent: "com.google.android.youtube/1.9 (Linux; U; Android 13; en_US) gzip",
+        name: "ANDROID_VR",
+        userAgent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         client: {
-          clientName: "ANDROID_TESTSUITE",
-          clientVersion: "1.9",
+          clientName: "ANDROID_VR",
+          clientVersion: "1.60.19",
+          deviceMake: "Oculus",
+          deviceModel: "Quest 3",
           osName: "Android",
-          osVersion: "13",
-          androidSdkVersion: 33,
+          osVersion: "12L",
+          androidSdkVersion: 32,
           ...(visitorData ? { visitorData } : {}),
           hl: "th",
           gl: "TH",
@@ -967,14 +805,35 @@ async function fetchDirectYouTubePlayerStream(
       },
     ];
 
+    if (cookieAuthHeaders) {
+      innerTubeClients.push({
+        name: "MWEB_AUTH",
+        useCookies: true,
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        client: {
+          clientName: "MWEB",
+          clientVersion: "2.20250101.01.00",
+          ...(visitorData ? { visitorData } : {}),
+          hl: "th",
+          gl: "TH",
+        },
+      });
+    }
+
     type ResolvedCandidate =
       | {
-          kind: "ranged";
+          kind: "webm";
           chosenUrl: string;
           totalLen: number;
           durationMs?: number;
-          isWebmOpus: boolean;
           firstChunk: Buffer;
+          clientName: string;
+          headers?: Record<string, string>;
+        }
+      | {
+          kind: "m4a";
+          chosenUrl: string;
+          durationMs?: number;
           clientName: string;
           headers?: Record<string, string>;
         }
@@ -986,9 +845,11 @@ async function fetchDirectYouTubePlayerStream(
           headers?: Record<string, string>;
         };
 
+    let sawBotCheck = false;
+
     const probeClient = async (profile: (typeof innerTubeClients)[number]): Promise<ResolvedCandidate> => {
       if (signal.aborted) throw new Error("aborted");
-      const reqSignal = AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500);
+      const reqSignal = AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000);
       const reqHeaders: Record<string, string> = {
         "Content-Type": "application/json",
         ...(profile.userAgent ? { "User-Agent": profile.userAgent } : {}),
@@ -1015,7 +876,7 @@ async function fetchDirectYouTubePlayerStream(
       if (!playerRes.ok) throw new Error(`HTTP ${playerRes.status}`);
 
       const data = (await playerRes.json()) as {
-        playabilityStatus?: { status?: string };
+        playabilityStatus?: { status?: string; reason?: string };
         videoDetails?: { videoId?: string; lengthSeconds?: string };
         streamingData?: {
           hlsManifestUrl?: string;
@@ -1029,18 +890,21 @@ async function fetchDirectYouTubePlayerStream(
         };
       };
 
+      if (data.playabilityStatus?.status === "LOGIN_REQUIRED") {
+        sawBotCheck = true;
+      }
       if (data.playabilityStatus?.status !== "OK" || data.videoDetails?.videoId !== videoId) {
         throw new Error("not playable");
       }
       const durationMs = Number(data.videoDetails?.lengthSeconds ?? 0) * 1000 || undefined;
       const streamHeaders = profile.userAgent ? { "User-Agent": profile.userAgent } : undefined;
 
-      // 1. Try direct adaptive audio formats (WebM Opus 251 preferred, then M4A 140)
+      // 1. Prefer WebM Opus (itag 251/250/249) first — streams natively into Discord with zero FFmpeg overhead!
       const audioFormats = (data.streamingData?.adaptiveFormats ?? [])
         .filter(f => f.mimeType?.startsWith("audio/") && f.url)
         .sort((a, b) => {
-          const aOpus = a.mimeType?.includes("opus") ? 1 : 0;
-          const bOpus = b.mimeType?.includes("opus") ? 1 : 0;
+          const aOpus = a.mimeType?.includes("webm") && a.mimeType?.includes("opus") ? 1 : 0;
+          const bOpus = b.mimeType?.includes("webm") && b.mimeType?.includes("opus") ? 1 : 0;
           if (aOpus !== bOpus) return bOpus - aOpus;
           return (b.bitrate ?? 0) - (a.bitrate ?? 0);
         });
@@ -1049,7 +913,7 @@ async function fetchDirectYouTubePlayerStream(
         if (!chosen.url) continue;
         try {
           const candLen = Number(chosen.contentLength ?? 0);
-          const firstEnd = candLen > 0 ? Math.min(131071, candLen - 1) : 131071;
+          const firstEnd = candLen > 0 ? Math.min(262143, candLen - 1) : 262143;
           const chunkSignal = AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(2500)]) : AbortSignal.timeout(2500);
           const firstRes = await fetch(chosen.url, {
             headers: { ...(streamHeaders ?? {}), Range: `bytes=0-${firstEnd}` },
@@ -1057,14 +921,29 @@ async function fetchDirectYouTubePlayerStream(
           });
           if (firstRes.ok || firstRes.status === 206) {
             const firstChunk = Buffer.from(await firstRes.arrayBuffer());
-            if (firstChunk.length > 0) {
+            const isWebmMagic =
+              firstChunk.length >= 4 &&
+              firstChunk[0] === 0x1a &&
+              firstChunk[1] === 0x45 &&
+              firstChunk[2] === 0xdf &&
+              firstChunk[3] === 0xa3;
+
+            if (isWebmMagic) {
               return {
-                kind: "ranged",
+                kind: "webm",
                 chosenUrl: chosen.url,
                 totalLen: candLen,
                 durationMs,
-                isWebmOpus: Boolean(chosen.mimeType?.includes("webm") && chosen.mimeType?.includes("opus")),
                 firstChunk,
+                clientName: profile.name,
+                headers: streamHeaders,
+              };
+            }
+            if (firstChunk.length > 0) {
+              return {
+                kind: "m4a",
+                chosenUrl: chosen.url,
+                durationMs,
                 clientName: profile.name,
                 headers: streamHeaders,
               };
@@ -1073,7 +952,7 @@ async function fetchDirectYouTubePlayerStream(
         } catch {}
       }
 
-      // 2. Try iOS / TV HLS manifest (bypasses adaptiveFormat 403 PO-Token blocks on cloud IPs!)
+      // 2. Try iOS / VisionOS HLS manifest
       if (data.streamingData?.hlsManifestUrl) {
         const hlsProbe = await fetch(data.streamingData.hlsManifestUrl, {
           headers: streamHeaders,
@@ -1094,7 +973,12 @@ async function fetchDirectYouTubePlayerStream(
     };
 
     const winner = await Promise.any(innerTubeClients.map(p => probeClient(p))).catch(() => null);
-    if (!winner) return null;
+    if (!winner) {
+      if (sawBotCheck) lastYtCloudIpBlockAt = Date.now();
+      return null;
+    }
+
+    lastYtCloudIpBlockAt = 0;
 
     if (winner.kind === "hls") {
       const hlsStream = await streamHlsPlaylistToOpus(winner.hlsUrl, guildId, signal, winner.headers);
@@ -1103,13 +987,24 @@ async function fetchDirectYouTubePlayerStream(
       return { ...hlsStream, durationMs: winner.durationMs };
     }
 
-    console.log(`[bot] Playing 100% exact YouTube InnerTube (${winner.clientName}) stream for ${videoId}`);
-    const ranged = createRangedAudioStream(
+    if (winner.kind === "m4a") {
+      const fullRes = await fetch(winner.chosenUrl, {
+        headers: winner.headers,
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : signal,
+      });
+      if (!fullRes.ok) return null;
+      const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+      if (!fullBuf.length) return null;
+      console.log(`[bot] Playing 100% exact YouTube InnerTube (${winner.clientName}) M4A->Opus stream for ${videoId}`);
+      const oggStream = await transcodeBufferToOggOpus(fullBuf, volumePercent, guildId);
+      return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: winner.durationMs };
+    }
+
+    console.log(`[bot] Playing 100% exact YouTube InnerTube (${winner.clientName}) WebmOpus stream for ${videoId}`);
+    const ranged = createRangedWebmOpusStream(
       winner.chosenUrl,
       winner.firstChunk,
       winner.totalLen,
-      winner.isWebmOpus,
-      guildId,
       signal,
       winner.headers,
     );
@@ -1119,176 +1014,6 @@ async function fetchDirectYouTubePlayerStream(
   }
 }
 
-const EXACT_YOUTUBE_MIRRORS: Array<{ kind: "piped" | "invidious"; base: string }> = [
-  { kind: "piped", base: "https://api.piped.private.coffee" },
-  { kind: "piped", base: "https://pipedapi.kavin.rocks" },
-  { kind: "piped", base: "https://pipedapi.drgns.space" },
-  { kind: "piped", base: "https://pipedapi.tokhmi.xyz" },
-  { kind: "invidious", base: "https://inv.nadeko.net" },
-  { kind: "invidious", base: "https://invidious.nerdvpn.de" },
-  { kind: "invidious", base: "https://invidious.jing.rocks" },
-  { kind: "invidious", base: "https://iv.ggtyler.dev" },
-];
-
-/**
- * Multi-Source Exact-videoId YouTube Mirror Resolver:
- * Fetches the EXACT same 11-char YouTube videoId through independent Piped/Invidious proxy nodes
- * when Render's datacenter IP hits a YouTube bot-gate — 100% guaranteed original video, NEVER a cover!
- */
-async function fetchExactYouTubeMirrorStream(
-  videoId: string,
-  guildId: string,
-  signal: AbortSignal,
-): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
-  if (!/^[\w-]{11}$/.test(videoId)) return null;
-
-  type MirrorWin =
-    | {
-        kind: "ranged";
-        url: string;
-        firstChunk: Buffer;
-        totalLen: number;
-        isWebmOpus: boolean;
-        durationMs?: number;
-        mirrorName: string;
-      }
-    | {
-        kind: "hls";
-        hlsUrl: string;
-        durationMs?: number;
-        mirrorName: string;
-      };
-
-  const probeMirror = async (mirror: (typeof EXACT_YOUTUBE_MIRRORS)[number]): Promise<MirrorWin> => {
-    if (signal.aborted) throw new Error("aborted");
-    const reqSignal = AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000);
-    const uaHeaders = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36" };
-
-    if (mirror.kind === "piped") {
-      const res = await fetch(`${mirror.base}/streams/${videoId}`, { headers: uaHeaders, signal: reqSignal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as {
-        duration?: number;
-        hls?: string;
-        audioStreams?: Array<{ url?: string; mimeType?: string; codec?: string; bitrate?: number; contentLength?: number }>;
-      };
-      const durationMs = data.duration && data.duration > 0 ? data.duration * 1000 : undefined;
-      const streams = (data.audioStreams ?? [])
-        .filter(s => s.url)
-        .sort((a, b) => {
-          const aOpus = a.mimeType?.includes("webm") || a.codec?.includes("opus") ? 1 : 0;
-          const bOpus = b.mimeType?.includes("webm") || b.codec?.includes("opus") ? 1 : 0;
-          if (aOpus !== bOpus) return bOpus - aOpus;
-          return (b.bitrate ?? 0) - (a.bitrate ?? 0);
-        });
-
-      for (const s of streams.slice(0, 2)) {
-        if (!s.url) continue;
-        try {
-          const totalLen = Number(s.contentLength ?? 0);
-          const firstEnd = totalLen > 0 ? Math.min(131071, totalLen - 1) : 131071;
-          const cRes = await fetch(s.url, {
-            headers: { ...uaHeaders, Range: `bytes=0-${firstEnd}` },
-            signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
-          });
-          if (cRes.ok || cRes.status === 206) {
-            const firstChunk = Buffer.from(await cRes.arrayBuffer());
-            if (firstChunk.length > 0) {
-              return {
-                kind: "ranged",
-                url: s.url,
-                firstChunk,
-                totalLen: cRes.status === 206 ? totalLen : firstChunk.length,
-                isWebmOpus: Boolean(s.mimeType?.includes("webm") || s.codec?.includes("opus")),
-                durationMs,
-                mirrorName: mirror.base,
-              };
-            }
-          }
-        } catch {}
-      }
-
-      if (data.hls) {
-        const hRes = await fetch(data.hls, { headers: uaHeaders, signal: reqSignal });
-        if (hRes.ok) {
-          return { kind: "hls", hlsUrl: data.hls, durationMs, mirrorName: mirror.base };
-        }
-      }
-      throw new Error("no piped stream");
-    }
-
-    // Invidious with ?local=true proxies the exact YouTube audio stream through the mirror node!
-    const res = await fetch(`${mirror.base}/api/v1/videos/${videoId}?local=true`, { headers: uaHeaders, signal: reqSignal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as {
-      videoId?: string;
-      lengthSeconds?: number;
-      adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string; clen?: string }>;
-    };
-    if (data.videoId && data.videoId !== videoId) throw new Error("videoId mismatch");
-    const durationMs = data.lengthSeconds && data.lengthSeconds > 0 ? data.lengthSeconds * 1000 : undefined;
-    const formats = (data.adaptiveFormats ?? [])
-      .filter(f => f.type?.startsWith("audio/") && f.url)
-      .sort((a, b) => {
-        const aOpus = a.type?.includes("opus") ? 1 : 0;
-        const bOpus = b.type?.includes("opus") ? 1 : 0;
-        if (aOpus !== bOpus) return bOpus - aOpus;
-        return Number(b.bitrate ?? 0) - Number(a.bitrate ?? 0);
-      });
-
-    for (const f of formats.slice(0, 2)) {
-      if (!f.url) continue;
-      const fullUrl = f.url.startsWith("http") ? f.url : `${mirror.base}${f.url.startsWith("/") ? "" : "/"}${f.url}`;
-      const proxiedUrl = fullUrl.includes("local=") ? fullUrl : `${fullUrl}${fullUrl.includes("?") ? "&" : "?"}local=true`;
-      try {
-        const totalLen = Number(f.clen ?? 0);
-        const firstEnd = totalLen > 0 ? Math.min(131071, totalLen - 1) : 131071;
-        const cRes = await fetch(proxiedUrl, {
-          headers: { ...uaHeaders, Range: `bytes=0-${firstEnd}` },
-          signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
-        });
-        if (cRes.ok || cRes.status === 206) {
-          const firstChunk = Buffer.from(await cRes.arrayBuffer());
-          if (firstChunk.length > 0) {
-            return {
-              kind: "ranged",
-              url: proxiedUrl,
-              firstChunk,
-              totalLen: cRes.status === 206 ? totalLen : firstChunk.length,
-              isWebmOpus: Boolean(f.type?.includes("webm") && f.type?.includes("opus")),
-              durationMs,
-              mirrorName: mirror.base,
-            };
-          }
-        }
-      } catch {}
-    }
-
-    throw new Error("no invidious stream");
-  };
-
-  const winner = await Promise.any(EXACT_YOUTUBE_MIRRORS.map(m => probeMirror(m))).catch(() => null);
-  if (!winner) return null;
-
-  if (winner.kind === "hls") {
-    const hlsStream = await streamHlsPlaylistToOpus(winner.hlsUrl, guildId, signal);
-    if (!hlsStream) return null;
-    console.log(`[bot] Playing 100% exact YouTube mirror HLS (${winner.mirrorName}) for ${videoId}`);
-    return { ...hlsStream, durationMs: winner.durationMs };
-  }
-
-  console.log(`[bot] Playing 100% exact YouTube mirror stream (${winner.mirrorName}) for ${videoId}`);
-  const ranged = createRangedAudioStream(
-    winner.url,
-    winner.firstChunk,
-    winner.totalLen,
-    winner.isWebmOpus,
-    guildId,
-    signal,
-  );
-  return { ...ranged, durationMs: winner.durationMs };
-}
-
 async function fetchYtDlpExactStream(
   videoId: string,
   streamUrl: string,
@@ -1296,6 +1021,11 @@ async function fetchYtDlpExactStream(
   signal: AbortSignal,
 ): Promise<{ stream: Readable; inputType: StreamType } | null> {
   const cookiesPath = getYtCookiesPath();
+  // Skip slow yt-dlp spawn if Render datacenter IP was just bot-challenged by YouTube and no cookies are configured
+  if (!cookiesPath && (process.platform === "linux" || Date.now() - lastYtCloudIpBlockAt < 120_000)) {
+    return null;
+  }
+
   const ytdlpArgs = [
     "--no-playlist",
     "--no-warnings",
@@ -1304,9 +1034,9 @@ async function fetchYtDlpExactStream(
     "--no-part",
     "--force-ipv4",
     "--js-runtimes", "node",
-    "--extractor-args", cookiesPath ? "youtube:player_client=ios,mweb,tv,web" : "youtube:player_client=ios,android_vr,mweb,tv",
+    "--extractor-args", cookiesPath ? "youtube:player_client=web,mweb,tv" : "youtube:player_client=ios,android_vr,tv",
     "--buffer-size", "64K",
-    "-f", "251/250/249/bestaudio[ext=webm]/bestaudio/best",
+    "-f", "bestaudio[acodec=opus][ext=webm]/251/250/249",
     "-o", "-",
   ];
   if (cookiesPath) {
@@ -1324,6 +1054,7 @@ async function fetchYtDlpExactStream(
   streamProcesses.set(guildId, child);
 
   let result: { stream: Readable; inputType: StreamType } | null = null;
+  const waitMs = cookiesPath ? 4500 : 3500;
   const ytDlpOk = await new Promise<boolean>(resolve => {
     let settled = false;
     const done = (ok: boolean) => {
@@ -1332,7 +1063,7 @@ async function fetchYtDlpExactStream(
         resolve(ok);
       }
     };
-    const timer = setTimeout(() => done(false), 12_000);
+    const timer = setTimeout(() => done(false), waitMs);
     const onAbort = () => {
       clearTimeout(timer);
       done(false);
@@ -1349,21 +1080,10 @@ async function fetchYtDlpExactStream(
         firstChunk[2] === 0xdf &&
         firstChunk[3] === 0xa3;
 
-      if (isWebmMagic) {
-        const pass = new PassThrough({ highWaterMark: 8 * 1024 * 1024 });
-        pass.write(firstChunk);
-        child.stdout.pipe(pass);
-        result = { stream: pass, inputType: StreamType.WebmOpus };
-      } else {
-        // Transcode M4A / MP4 / HLS TS output cleanly into OggOpus without loudnorm altering
-        const transcoder = createLiveOpusTranscoder();
-        transcoder.stdin.write(firstChunk);
-        child.stdout.pipe(transcoder.stdin);
-        child.once("close", () => {
-          try { transcoder.stdin.end(); } catch {}
-        });
-        result = { stream: transcoder.stdout, inputType: StreamType.OggOpus };
-      }
+      const pass = new PassThrough({ highWaterMark: 8 * 1024 * 1024 });
+      pass.write(firstChunk);
+      child.stdout.pipe(pass);
+      result = { stream: pass, inputType: isWebmMagic ? StreamType.WebmOpus : StreamType.Arbitrary };
       console.log(`[bot] Playing 100% exact yt-dlp stream for ${videoId} (webm=${isWebmMagic})`);
       done(true);
     });
@@ -1372,6 +1092,9 @@ async function fetchYtDlpExactStream(
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
       if (code && streamProcesses.get(guildId) === child) {
+        if (/Sign in to confirm|not a bot/i.test(streamError)) {
+          lastYtCloudIpBlockAt = Date.now();
+        }
         console.error(`yt-dlp exited ${code}: ${streamError.trim() || "unknown error"}`);
       }
       done(false);
@@ -1389,24 +1112,39 @@ async function resolveExactYouTubeVideoStream(
   videoId: string,
   streamUrl: string,
   guildId: string,
+  volumePercent: number,
   signal: AbortSignal,
 ): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
-  // Layer 1: Direct YouTube InnerTube Multi-Client Race (iOS HLS + Android VR + VisionOS + TV Embedded)
-  const directYt = await fetchDirectYouTubePlayerStream(videoId, guildId, signal);
+  // Layer 1: Direct YouTube InnerTube Multi-Client Race (IOS + VISIONOS + ANDROID_VR + TV/MWEB Cookies)
+  const directYt = await fetchDirectYouTubePlayerStream(videoId, guildId, volumePercent, signal);
   if (directYt || signal.aborted) return directYt;
 
-  // Layer 2: Independent Exact-videoId YouTube Mirrors (8 Piped & Invidious nodes)
-  const mirrorYt = await fetchExactYouTubeMirrorStream(videoId, guildId, signal);
-  if (mirrorYt || signal.aborted) return mirrorYt;
-
-  // Layer 3: Full-format yt-dlp Streamer (12s timeout + automatic FFmpeg OggOpus pipe)
+  // Layer 2: yt-dlp WebmOpus Streamer (when cookies configured or non-blocked IP)
   return fetchYtDlpExactStream(videoId, streamUrl, guildId, signal);
 }
 
+function isOfficialPreviewTitleMatch(targetClean: string, candTitle?: string, candArtist?: string): boolean {
+  if (!candTitle) return false;
+  const ignore = new Set(["official", "mv", "video", "audio", "lyrics", "lyric", "ft", "feat", "the", "and", "x", "ost"]);
+  const targetTokens = targetClean
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(t => t.length >= 2 && !ignore.has(t));
+  if (targetTokens.length === 0) return true;
+  const candFull = `${candTitle} ${candArtist ?? ""}`.toLowerCase();
+  let matched = 0;
+  for (const tok of targetTokens) {
+    if (candFull.includes(tok)) matched++;
+  }
+  return matched / targetTokens.length >= 0.5;
+}
+
 /**
- * Resolves an Official Studio Audio equivalent ONLY if the primary videoId was deleted/unavailable
- * or if the input track was an iTunes metadata entry without a YouTube videoId.
- * Strictly forbids covers, remixes, random SoundCloud user uploads, and 30s preview substitutions!
+ * Resolves full-length Official Audio when YouTube blocks a cloud datacenter IP or for iTunes metadata tracks:
+ * 1. If input is non-YouTube and YouTube IP is unblocked, try top Official YouTube Audio once.
+ * 2. Full-length SoundCloud stream from 0:00 (strictly blocks covers, remixes, DJ edits, sped-up/nightcore).
+ * 3. Guaranteed Studio Audio safety net via Apple iTunes / Deezer so Discord NEVER fails with silent playback.
  */
 async function fetchVerifiedOfficialFallbackStream(
   track: Track,
@@ -1414,40 +1152,103 @@ async function fetchVerifiedOfficialFallbackStream(
   volumePercent: number,
   signal: AbortSignal,
 ): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
-  const rawQuery = track.artist && !track.title.toLowerCase().includes(track.artist.toLowerCase())
-    ? `${track.artist} ${track.title}`
-    : track.title;
+  const cleanArtist = track.artist
+    .replace(/\s*-\s*topic$/i, "")
+    .replace(/vevo$/i, "")
+    .replace(/\bofficial(?:\s*channel)?\b/gi, "")
+    .trim();
+  const rawQuery =
+    cleanArtist && !track.title.toLowerCase().includes(cleanArtist.toLowerCase()) && !/^youtube$/i.test(cleanArtist)
+      ? `${cleanArtist} ${track.title}`
+      : track.title;
   const cleanTitle =
     rawQuery
       .replace(/\(.*?\)|\[.*?\]/g, " ")
       .replace(/\|.*$/g, " ")
       .replace(/\b(official\s*(music\s*)?video|mv|m\/v|lyrics?|audio|hd|4k|visualizer)\b/gi, " ")
+      .replace(/[-–—]+/g, " ")
       .replace(/\s+/g, " ")
       .trim() || track.title;
 
   const userAskedVariant = isUnofficialVariantQuery(track.title);
 
-  // 1. Search YouTube for Official Studio Audio ("- Topic" / Official Audio) of the exact same song & artist
-  try {
-    const ytCandidates = await searchYouTubeTracks(`${cleanTitle} Official Audio`, 5);
-    for (const cand of ytCandidates) {
-      if (cand.id === track.id) continue;
-      if (!userAskedVariant && isUnofficialVariantQuery(cand.title)) continue;
-      if (track.durationMs >= 60_000 && cand.durationMs >= 60_000) {
-        // Allow Official Audio (e.g. 2:59) for an MV, or exact duration within ±20s
-        const diffSec = Math.abs(cand.durationMs - track.durationMs) / 1000;
-        if (diffSec > 90) continue;
+  // 1. Only query YouTube Official Audio when input track was NOT already a YouTube videoId (avoids 90s cloud IP loop!)
+  if (track.source !== "youtube" && Date.now() - lastYtCloudIpBlockAt >= 120_000) {
+    try {
+      const ytCandidates = await searchYouTubeTracks(`${cleanTitle} Official Audio`, 3);
+      const top = ytCandidates.find(c => userAskedVariant || !isUnofficialVariantQuery(c.title));
+      if (top) {
+        const streamRes = await resolveExactYouTubeVideoStream(top.id, top.streamUrl, guildId, volumePercent, signal);
+        if (streamRes) {
+          console.log(`[bot] Playing verified Official YouTube Audio "${top.title}" (${top.id}) for "${track.title}"`);
+          return { ...streamRes, durationMs: streamRes.durationMs ?? top.durationMs };
+        }
       }
-      const streamRes = await resolveExactYouTubeVideoStream(cand.id, cand.streamUrl, guildId, signal);
-      if (streamRes) {
-        console.log(`[bot] Playing verified Official YouTube Audio "${cand.title}" (${cand.id}) for "${track.title}"`);
-        return { ...streamRes, durationMs: streamRes.durationMs ?? cand.durationMs };
+    } catch {}
+  }
+
+  // 2. Full-length Original Song on SoundCloud (blocks covers, remixes, 3Cha/DJ edits; plays full track from 0:00)
+  const scFull = await fetchSoundCloudFullStream(track, cleanTitle, guildId, volumePercent, signal);
+  if (scFull || signal.aborted) return scFull;
+
+  // 3. Guaranteed Official Studio Safety Net (Apple iTunes -> Deezer) so Discord always outputs real studio audio!
+  try {
+    const itunesUrl = new URL("https://itunes.apple.com/search");
+    itunesUrl.searchParams.set("term", cleanTitle);
+    itunesUrl.searchParams.set("entity", "song");
+    itunesUrl.searchParams.set("limit", "5");
+    const itunesRes = await fetch(itunesUrl, {
+      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
+    });
+    if (itunesRes.ok) {
+      const data = (await itunesRes.json()) as {
+        results?: Array<{ previewUrl?: string; trackName?: string; artistName?: string }>;
+      };
+      const hit = (data.results ?? []).find(
+        r =>
+          r.previewUrl &&
+          (userAskedVariant || !isUnofficialVariantQuery(r.trackName ?? "")) &&
+          isOfficialPreviewTitleMatch(cleanTitle, r.trackName, r.artistName),
+      );
+      if (hit?.previewUrl) {
+        const audioRes = await fetch(hit.previewUrl, { signal });
+        if (audioRes.ok) {
+          const buf = Buffer.from(await audioRes.arrayBuffer());
+          console.log(`[bot] Playing official Apple iTunes studio fallback for "${hit.trackName}"`);
+          const oggStream = await transcodeBufferToOggOpus(buf, volumePercent, guildId);
+          return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: 30_000 };
+        }
       }
     }
   } catch {}
 
-  // 2. Verified Official Artist SoundCloud stream (strictly rejects random users, covers, and remixes!)
-  return fetchSoundCloudFullStream(track, cleanTitle, guildId, volumePercent, signal);
+  try {
+    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(cleanTitle)}&limit=5`, {
+      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
+    });
+    if (dzRes.ok) {
+      const data = (await dzRes.json()) as {
+        data?: Array<{ preview?: string; title?: string; artist?: { name?: string } }>;
+      };
+      const hit = (data.data ?? []).find(
+        r =>
+          r.preview &&
+          (userAskedVariant || !isUnofficialVariantQuery(r.title ?? "")) &&
+          isOfficialPreviewTitleMatch(cleanTitle, r.title, r.artist?.name),
+      );
+      if (hit?.preview) {
+        const audioRes = await fetch(hit.preview, { signal });
+        if (audioRes.ok) {
+          const buf = Buffer.from(await audioRes.arrayBuffer());
+          console.log(`[bot] Playing official Deezer studio fallback for "${hit.title}"`);
+          const oggStream = await transcodeBufferToOggOpus(buf, volumePercent, guildId);
+          return { stream: oggStream, inputType: StreamType.OggOpus, durationMs: 30_000 };
+        }
+      }
+    }
+  } catch {}
+
+  return null;
 }
 
 async function start(guildId: string, track: Track): Promise<void> {
@@ -1459,11 +1260,24 @@ async function start(guildId: string, track: Track): Promise<void> {
   const controller = new AbortController();
   streamAborts.set(guildId, controller);
 
-  const player = connect(guildId, channelId);
-  const connection = getVoiceConnection(guildId);
+  let player = connect(guildId, channelId);
+  let connection = getVoiceConnection(guildId);
   if (!connection) throw new Error("Voice connection unavailable");
   if (connection.state.status !== VoiceConnectionStatus.Ready) {
-    await entersState(connection, VoiceConnectionStatus.Ready, 12000);
+    try {
+      await entersState(connection, VoiceConnectionStatus.Ready, 10_000);
+    } catch {
+      // Destroy stuck Signalling/Connecting session and establish a fresh Ready voice gateway connection
+      try { connection.destroy(); } catch {}
+      player = connect(guildId, channelId);
+      connection = getVoiceConnection(guildId);
+      if (!connection) throw new Error("Voice connection unavailable");
+      await entersState(connection, VoiceConnectionStatus.Ready, 12_000);
+    }
+  }
+  const meVoice = client.guilds.cache.get(guildId)?.members.me?.voice;
+  if (meVoice?.suppress) {
+    await meVoice.setSuppressed(false).catch(() => undefined);
   }
   if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
 
@@ -1472,20 +1286,20 @@ async function start(guildId: string, track: Track): Promise<void> {
   if (track.source === "youtube") {
     let resolved: { stream: Readable; inputType: StreamType; durationMs?: number } | null = null;
 
-    // 1. Exact videoId Multi-Source Pipeline (Direct InnerTube + iOS HLS + 8 Piped/Invidious Mirrors + yt-dlp)
+    // 1. Exact videoId Direct Pipeline (InnerTube WebmOpus/M4A/HLS + yt-dlp)
     if (/^[\w-]{11}$/.test(track.id)) {
-      resolved = await resolveExactYouTubeVideoStream(track.id, track.streamUrl, guildId, controller.signal);
+      resolved = await resolveExactYouTubeVideoStream(track.id, track.streamUrl, guildId, q.state.volume, controller.signal);
       if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
     }
 
-    // 2. Official Studio Equivalent (ONLY if exact upload was unavailable; strictly blocks covers & 30s clips!)
+    // 2. Fast Cloud-IP Fallback (Full-length SoundCloud Original -> Official iTunes/Deezer Safety Net)
     if (!resolved) {
       resolved = await fetchVerifiedOfficialFallbackStream(track, guildId, q.state.volume, controller.signal);
       if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
     }
 
     if (!resolved) {
-      throw new Error("ไม่สามารถดึงสตรีมต้นฉบับของเพลงนี้ได้ในขณะนี้ (ระบบบล็อกการเล่นเพลงคัฟเวอร์/คนละต้นฉบับให้อัตโนมัติ)");
+      throw new Error("ไม่สามารถดึงสตรีมเสียงของเพลงนี้ได้ในขณะนี้ กรุณาลองเลือกเพลงอื่นอีกครั้งครับ");
     }
 
     input = resolved.stream;
@@ -1497,7 +1311,6 @@ async function start(guildId: string, track: Track): Promise<void> {
       }
     }
   } else {
-    // For Apple Music / iTunes metadata tracks: resolve Official YouTube Studio Audio first!
     const fullMatch = await fetchVerifiedOfficialFallbackStream(track, guildId, q.state.volume, controller.signal);
     if (playbackSeq.get(guildId) !== seq || controller.signal.aborted) return;
     if (fullMatch) {

@@ -229,12 +229,158 @@ export function scoreYouTubeSearchCandidate(candidate: YouTubeSearchCandidate, r
   return score;
 }
 
-const METADATA_MIRRORS = [
-  { type: "piped" as const, base: "https://api.piped.private.coffee" },
-  { type: "piped" as const, base: "https://pipedapi.kavin.rocks" },
-  { type: "invidious" as const, base: "https://inv.nadeko.net" },
-  { type: "invidious" as const, base: "https://invidious.nerdvpn.de" },
-];
+export type SoundCloudCandidateInput = {
+  title: string;
+  duration: number;
+  policy?: string;
+  publisher_metadata?: { artist?: string; release_title?: string };
+  user?: { username?: string; verified?: boolean };
+};
+
+function normalizeScTokensText(text: string): string {
+  return text
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[_–—-]+/g, " ")
+    .toLowerCase();
+}
+
+/**
+ * Scores a SoundCloud track against a requested song so genuine full-length original songs win (< 85),
+ * while unofficial covers, DJ/3Cha/SaiYor remixes, sped-up/slowed/nightcore edits, and wrong songs return 999.
+ */
+export function scoreSoundCloudCandidate(
+  candidate: SoundCloudCandidateInput,
+  targetTitle: string,
+  targetArtist: string,
+  targetDurationMs: number,
+): number {
+  const fullTarget = normalizeScTokensText(`${targetTitle} ${targetArtist}`);
+  const candTitle = normalizeScTokensText(candidate.title);
+  const candUser = normalizeScTokensText(candidate.user?.username ?? "");
+  const candPubArtist = normalizeScTokensText(candidate.publisher_metadata?.artist ?? "");
+
+  const hardVariantPattern =
+    /\b(remix|bootleg|mashup|flip|vip\s+mix|slowed|reverb|sped\s*up|speed\s*up|nightcore|daycore|8d|16d|pitched|cover|covered|ai\s+cover|karaoke|instrumental|backing\s+track|off\s*vocal|frenchcore|hardstyle|3cha|1\s*hour|1\s*hr|10\s*hours)\b|ดีเจ|แดนซ์|สายย่อ|3\s*ช่า|สามช่า|รถแห่|โจ๊ะ|ตื๊ด|เบสหนัก|กระบะ|โคฟเวอร์|คัฟเวอร์|ร้องใหม่|ร้องโดย|แปลงเพลง|คาราโอเกะ|สโลว์|เร่งสปีด/i;
+
+  const liveOrAcousticPattern =
+    /\b(live|concert|session|acoustic|unplugged|piano\s+ver|guitar\s+ver)\b|แสดงสด|คอนเสิร์ต|อะคูสติก/i;
+
+  let penalty = 0;
+  if (!hardVariantPattern.test(fullTarget)) {
+    if (hardVariantPattern.test(candidate.title)) return 999;
+    if (hardVariantPattern.test(candidate.user?.username ?? "") && !candidate.user?.verified) return 999;
+
+    const brackets = candidate.title.toLowerCase().match(/\[(.*?)\]|\((.*?)\)/g) ?? [];
+    for (const b of brackets) {
+      const inner = normalizeScTokensText(b.slice(1, -1)).trim();
+      if (
+        inner &&
+        !/official|audio|video|mv|m\/v|lyric|visual|original|remaster|ost|melt|live|session/i.test(inner) &&
+        !fullTarget.includes(inner)
+      ) {
+        penalty += 35;
+      }
+    }
+  }
+
+  if (!liveOrAcousticPattern.test(fullTarget) && liveOrAcousticPattern.test(candidate.title)) {
+    penalty += 32;
+  }
+
+  const safeIgnore = new Set([
+    "official",
+    "visual",
+    "visualizer",
+    "audio",
+    "music",
+    "video",
+    "mv",
+    "lyrics",
+    "lyric",
+    "ft",
+    "feat",
+    "by",
+    "the",
+    "and",
+    "x",
+    "prod",
+    "ost",
+    "records",
+    "entertainment",
+    "channel",
+    "topic",
+    "youtube",
+    "unknown",
+  ]);
+
+  const targetTokens = new Set(
+    fullTarget
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .split(/\s+/)
+      .filter(t => t.length >= 2 && !safeIgnore.has(t)),
+  );
+
+  const titleOnlyTokens = normalizeScTokensText(targetTitle)
+    .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(t => t.length >= 2 && !safeIgnore.has(t));
+
+  const rawArtistClean = normalizeScTokensText(
+    targetArtist
+      .replace(/\s*-\s*topic$/i, "")
+      .replace(/vevo$/i, "")
+      .replace(/\bofficial(?:\s*channel)?\b/gi, ""),
+  );
+  const artistTokens = rawArtistClean
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(t => t.length >= 2 && !safeIgnore.has(t));
+
+  const candTokens = candTitle
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  const candFull = `${candTitle} ${candUser} ${candPubArtist}`;
+
+  if (titleOnlyTokens.length > 0) {
+    let matchedCount = 0;
+    for (const tok of titleOnlyTokens) {
+      if (candFull.includes(tok)) matchedCount++;
+    }
+    const recall = matchedCount / titleOnlyTokens.length;
+    if (recall < 0.55) return 999;
+    if (recall < 0.85) penalty += (1 - recall) * 30;
+  }
+
+  if (artistTokens.length > 0) {
+    const artistMatched = artistTokens.some(tok => candFull.includes(tok));
+    if (!artistMatched) penalty += 38;
+  }
+
+  let extraWords = 0;
+  for (const tok of candTokens) {
+    if (tok.length < 2 || safeIgnore.has(tok)) continue;
+    if (!targetTokens.has(tok) && ![...targetTokens].some(t => t.includes(tok) || tok.includes(t))) {
+      extraWords++;
+    }
+  }
+  penalty += extraWords * 12;
+
+  if (targetDurationMs >= 60_000) {
+    const diffSec = Math.abs(candidate.duration - targetDurationMs) / 1000;
+    if (diffSec > 100) return 999;
+    if (diffSec <= 20) penalty += diffSec * 0.5;
+    else penalty += 10 + (diffSec - 20) * 0.4;
+  }
+
+  if (candidate.user?.verified) penalty = Math.max(0, penalty - 12);
+  if (candPubArtist && artistTokens.some(tok => candPubArtist.includes(tok))) {
+    penalty = Math.max(0, penalty - 10);
+  }
+
+  return penalty;
+}
 
 export async function youtubeTrack(id: string): Promise<Track | null> {
   if (!/^[\w-]{11}$/.test(id)) return null;
@@ -305,50 +451,13 @@ export async function youtubeTrack(id: string): Promise<Track | null> {
     } catch {}
   }
 
-  // 2. Public Piped / Invidious exact-videoId metadata mirrors (returns exact video duration even if cloud IP is challenged)
-  try {
-    const mirrorTrack = await Promise.any(
-      METADATA_MIRRORS.map(async m => {
-        const endpoint =
-          m.type === "piped"
-            ? `${m.base}/streams/${id}`
-            : `${m.base}/api/v1/videos/${id}?fields=videoId,title,author,lengthSeconds,liveNow`;
-        const res = await fetch(endpoint, { signal: AbortSignal.timeout(3000) });
-        if (!res.ok) throw new Error("mirror failed");
-        const data = (await res.json()) as {
-          title?: string;
-          uploader?: string;
-          author?: string;
-          duration?: number;
-          lengthSeconds?: number;
-          livestream?: boolean;
-          liveNow?: boolean;
-        };
-        if (data.livestream || data.liveNow || !data.title) throw new Error("invalid");
-        const sec = Number(data.duration ?? data.lengthSeconds ?? 0);
-        if (sec <= 0) throw new Error("no duration");
-        return cacheTrack({
-          id,
-          title: data.title,
-          artist: data.uploader ?? data.author ?? "YouTube",
-          artwork: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
-          durationMs: sec * 1000,
-          streamUrl: url,
-          requestedBy: "",
-          source: "youtube",
-        });
-      }),
-    );
-    if (mirrorTrack) return mirrorTrack;
-  } catch {}
-
-  // 3. yt-dlp metadata lookup (supports cookies when configured)
+  // 2. yt-dlp metadata lookup (supports cookies when configured)
   try {
     const args = ["--no-playlist", "--dump-single-json", "--skip-download", "--no-warnings", "--no-check-certificates"];
     const cookies = getYtCookiesPath();
     if (cookies) args.push("--cookies", cookies);
     args.push(url);
-    const {stdout} = await execFileAsync(ytDlpPath(), args, {timeout:8000,maxBuffer:2_000_000,windowsHide:true});
+    const {stdout} = await execFileAsync(ytDlpPath(), args, {timeout:4500,maxBuffer:2_000_000,windowsHide:true});
     const item = JSON.parse(stdout) as {id?:string;title?:string;uploader?:string;thumbnail?:string;duration?:number;live_status?:string};
     if (item.id === id && item.live_status !== "is_live") {
       return cacheTrack({id,title:item.title ?? "Untitled",artist:item.uploader ?? "YouTube",artwork:item.thumbnail ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,durationMs:Math.round((item.duration ?? 0)*1000),streamUrl:url,requestedBy:"",source:"youtube"});

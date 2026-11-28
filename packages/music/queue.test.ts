@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { GuildQueue, isUnofficialVariantQuery, scoreYouTubeSearchCandidate, youtubeVideoId } from "./src/index.ts";
+import { GuildQueue, isUnofficialVariantQuery, scoreSoundCloudCandidate, scoreYouTubeSearchCandidate, youtubeVideoId } from "./src/index.ts";
 import type { Track } from "@nexa/shared";
 const track = (id: string): Track => ({id,title:`Song ${id}`,artist:"Artist",artwork:null,durationMs:30000,streamUrl:`https://example.com/${id}.mp3`,requestedBy:"u1",source:"itunes-preview"});
 
@@ -107,4 +107,70 @@ test("explicit cover or remix search allows requested variant", () => {
     coverQuery,
   );
   assert.ok(coverCand > 100);
+});
+
+test("SoundCloud fallback scorer accepts full original tracks (even on unverified accounts or MV duration diff) while blocking covers and remixes", () => {
+  const targetTitle = "Alan Walker & Ava Max - Alone, Pt. II (Official Music Video)";
+  const targetArtist = "Alan Walker";
+  const mvDurationMs = 245_000;
+
+  const originalUnverified = scoreSoundCloudCandidate(
+    {
+      title: "AlanWalker_Ft_Ava_Max_-_Alone_Pt_II",
+      duration: 194_494,
+      user: { username: "abdo", verified: false },
+      publisher_metadata: { artist: "Alan Walker Ft. Ava Max" },
+    },
+    targetTitle,
+    targetArtist,
+    mvDurationMs,
+  );
+  const coverVerified = scoreSoundCloudCandidate(
+    {
+      title: "Alan Walker & Ava Max - Alone, Pt. II (Cover) | Sapphire",
+      duration: 182_773,
+      user: { username: "SAPPHIRE", verified: true },
+    },
+    targetTitle,
+    targetArtist,
+    mvDurationMs,
+  );
+  const djRemix = scoreSoundCloudCandidate(
+    {
+      title: "Alan Walker & Ava Max - Alone, Pt. II (Slowking Remix)",
+      duration: 177_191,
+      user: { username: "Slowking", verified: false },
+    },
+    targetTitle,
+    targetArtist,
+    mvDurationMs,
+  );
+
+  assert.ok(originalUnverified < 85, `expected original song to pass (<85), got ${originalUnverified}`);
+  assert.equal(coverVerified, 999);
+  assert.equal(djRemix, 999);
+
+  // Thai song check: NONT TANONT - โต๊ะริม (melt)
+  const thaiOriginal = scoreSoundCloudCandidate(
+    {
+      title: "Nont Tanont - โต๊ะริม (Melt) (Lyrics)",
+      duration: 247_000,
+      user: { username: "เจ้าชาย แห่งพันธสัญญา", verified: false },
+    },
+    "NONT TANONT - โต๊ะริม (melt) [Official MV]",
+    "LOVEiS+",
+    299_000,
+  );
+  const thaiSpeedUp = scoreSoundCloudCandidate(
+    {
+      title: "โต๊ะริม - NONT TANONT ( speed up )",
+      duration: 203_000,
+      user: { username: "gboylooksogood", verified: false },
+    },
+    "NONT TANONT - โต๊ะริม (melt) [Official MV]",
+    "LOVEiS+",
+    299_000,
+  );
+  assert.ok(thaiOriginal < 85, `expected Thai original song to pass (<85), got ${thaiOriginal}`);
+  assert.equal(thaiSpeedUp, 999);
 });
