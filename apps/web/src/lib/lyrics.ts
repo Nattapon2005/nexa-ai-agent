@@ -17,16 +17,21 @@ const lyricsCache = new Map<string, LyricsResult>();
 export function cleanTrackMetadata(rawTitle: string, rawArtist: string): {
   trackName: string;
   artistName: string;
+  primaryArtist: string;
+  bareTrackName: string;
   fallbackQuery: string;
 } {
   let title = rawTitle || "";
   let artist = rawArtist || "";
 
-  // Remove common YouTube bracket/parenthesis tags
+  // Remove common YouTube / Bilibili bracket/parenthesis clutter (including [IN MY ROOM SESSION], 【中字】, etc.)
   const noisePatterns: RegExp[] = [
-    /\(\s*(?:official|lyric|lyrics|mv|m\/v|audio|music\s*video|visualizer|live|performance|hd|4k|hq|remaster(?:ed)?|ost|original\s*soundtrack|ซับไทย|เนื้อเพลง)[^)]*\)/gi,
-    /\[\s*(?:official|lyric|lyrics|mv|m\/v|audio|music\s*video|visualizer|live|performance|hd|4k|hq|remaster(?:ed)?|ost|original\s*soundtrack|ซับไทย|เนื้อเพลง)[^\]]*\]/gi,
-    /【[^】]*(?:mv|pv|official|lyric)[^】]*】/gi,
+    /\([^)]*\b(?:official|lyric|lyrics|mv|m\/v|audio|music\s*video|visualizer|live|session|performance|acoustic|special|ver\.?|version|hd|4k|hq|remaster(?:ed)?|ost|original\s*soundtrack)\b[^)]*\)/gi,
+    /\[[^\]]*\b(?:official|lyric|lyrics|mv|m\/v|audio|music\s*video|visualizer|live|session|performance|acoustic|special|ver\.?|version|hd|4k|hq|remaster(?:ed)?|ost|original\s*soundtrack)\b[^\]]*\]/gi,
+    /\([^)]*(?:ซับไทย|เนื้อเพลง|เพลงประกอบ|แสดงสด|ห้องนอน)[^)]*\)/gi,
+    /\[[^\]]*(?:ซับไทย|เนื้อเพลง|เพลงประกอบ|แสดงสด|ห้องนอน)[^\]]*\]/gi,
+    /【[^】]*】/g,
+    /（[^）]*(?:中字|泰文|音译|歌词|MV|Official)[^）]*）/gi,
     /\(\s*(?:ft\.?|feat\.?|featuring|prod\.?\s*by|produced\s*by)[^)]*\)/gi,
     /\[\s*(?:ft\.?|feat\.?|featuring|prod\.?\s*by|produced\s*by)[^\]]*\]/gi,
     /\b(?:ft\.?|feat\.?|featuring|prod\.?\s*by)\s+[^-|/()[\]]+/gi,
@@ -58,7 +63,6 @@ export function cleanTrackMetadata(rawTitle: string, rawArtist: string): {
   if (dashSplit.length >= 2) {
     const left = dashSplit[0]!.trim();
     const right = dashSplit.slice(1).join(" - ").trim();
-    // If artist matches left side, right side is definitely the track name
     if (
       left &&
       right &&
@@ -69,9 +73,8 @@ export function cleanTrackMetadata(rawTitle: string, rawArtist: string): {
       artistName = left;
       trackName = right;
     } else if (left && right) {
-      // Often YouTube titles are "Artist - Song" even when uploader is a label
       trackName = right;
-      if (!artistName) artistName = left;
+      if (!artistName || /^youtube|bilibili|soundcloud$/i.test(artistName)) artistName = left;
     }
   }
 
@@ -79,11 +82,22 @@ export function cleanTrackMetadata(rawTitle: string, rawArtist: string): {
   trackName = trackName.replace(/^["'“”‘’]+|["'“”‘’]+$/g, "").trim() || rawTitle.trim();
   artistName = artistName.trim();
 
-  const fallbackQuery = [trackName, artistName].filter(Boolean).join(" ").trim();
+  // Extract primary artist before collab separators ("GAVIN:D x Violette Wautier" -> "GAVIN:D")
+  const primaryArtist =
+    artistName
+      .split(/\s+(?:x|×|&|feat\.?|ft\.?|with|,)\s+/i)[0]
+      ?.trim() || artistName;
+
+  // Bare track name without secondary parenthetical translation (e.g. "อย่ามากกว่าฉันก็พอ (Jealous)" -> "อย่ามากกว่าฉันก็พอ")
+  const bareTrackName = trackName.replace(/\s*\([^)]+\)\s*$/g, "").replace(/\s*（[^）]+）\s*$/g, "").trim() || trackName;
+
+  const fallbackQuery = [bareTrackName, primaryArtist].filter(Boolean).join(" ").trim();
 
   return {
     trackName,
     artistName,
+    primaryArtist,
+    bareTrackName,
     fallbackQuery,
   };
 }
@@ -184,51 +198,57 @@ export async function fetchSyncedLyrics(
   durationMs: number,
   signal?: AbortSignal,
 ): Promise<LyricsResult> {
-  const cacheKey = `${rawTitle.trim().toLowerCase()}::${rawArtist.trim().toLowerCase()}::${Math.round(durationMs / 1000)}`;
+  const cacheKey = `${rawTitle.trim().toLowerCase()}::${rawArtist.trim().toLowerCase()}`;
   const cached = lyricsCache.get(cacheKey);
   if (cached) return cached;
 
-  const { trackName, artistName, fallbackQuery } = cleanTrackMetadata(rawTitle, rawArtist);
+  const { trackName, artistName, primaryArtist, bareTrackName, fallbackQuery } = cleanTrackMetadata(rawTitle, rawArtist);
   const durationSec = durationMs > 0 ? Math.round(durationMs / 1000) : 0;
 
   try {
-    // 1. Try exact/fuzzy get endpoint with track_name, artist_name, and duration
-    if (trackName && artistName) {
-      const params = new URLSearchParams({
-        track_name: trackName,
-        artist_name: artistName,
-      });
-      if (durationSec > 0) {
-        params.set("duration", String(durationSec));
-      }
-      const getRes = await fetch(`https://lrclib.net/api/get?${params.toString()}`, { signal });
-      if (getRes.ok) {
-        const item = (await getRes.json()) as LrcLibItem;
-        const picked = pickBestCandidate([item], durationSec);
-        if (picked) {
-          lyricsCache.set(cacheKey, picked);
-          return picked;
+    // 1. Try exact/fuzzy get endpoint with (trackName, artistName) and (bareTrackName, primaryArtist)
+    const artistPairs = Array.from(new Set([artistName, primaryArtist].filter(Boolean)));
+    const titlePairs = Array.from(new Set([trackName, bareTrackName].filter(Boolean)));
+    for (const tName of titlePairs) {
+      for (const aName of artistPairs) {
+        const params = new URLSearchParams({
+          track_name: tName,
+          artist_name: aName,
+        });
+        if (durationSec > 0) {
+          params.set("duration", String(durationSec));
+        }
+        const getRes = await fetch(`https://lrclib.net/api/get?${params.toString()}`, { signal });
+        if (getRes.ok) {
+          const item = (await getRes.json()) as LrcLibItem;
+          const picked = pickBestCandidate([item], durationSec);
+          if (picked) {
+            lyricsCache.set(cacheKey, picked);
+            return picked;
+          }
         }
       }
     }
 
-    // 2. Try search endpoint with track_name & artist_name
-    if (trackName) {
-      const searchParams = new URLSearchParams({ track_name: trackName });
-      if (artistName) searchParams.set("artist_name", artistName);
-      const searchRes = await fetch(`https://lrclib.net/api/search?${searchParams.toString()}`, { signal });
-      if (searchRes.ok) {
-        const list = (await searchRes.json()) as LrcLibItem[];
-        const picked = pickBestCandidate(list, durationSec);
-        if (picked) {
-          lyricsCache.set(cacheKey, picked);
-          return picked;
+    // 2. Try search endpoint with track_name & primaryArtist / artistName
+    for (const tName of titlePairs) {
+      for (const aName of [...artistPairs, ""]) {
+        const searchParams = new URLSearchParams({ track_name: tName });
+        if (aName) searchParams.set("artist_name", aName);
+        const searchRes = await fetch(`https://lrclib.net/api/search?${searchParams.toString()}`, { signal });
+        if (searchRes.ok) {
+          const list = (await searchRes.json()) as LrcLibItem[];
+          const picked = pickBestCandidate(list, durationSec);
+          if (picked) {
+            lyricsCache.set(cacheKey, picked);
+            return picked;
+          }
         }
       }
     }
 
-    // 3. Fallback search by query `q` with trackName only (handles cases where YouTube uploader name is not the artist)
-    const queriesToTry = Array.from(new Set([fallbackQuery, trackName].filter(Boolean)));
+    // 3. Fallback search by query `q`
+    const queriesToTry = Array.from(new Set([fallbackQuery, bareTrackName, trackName].filter(Boolean)));
     for (const q of queriesToTry) {
       const qRes = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, { signal });
       if (qRes.ok) {

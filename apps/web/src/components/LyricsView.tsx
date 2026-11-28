@@ -18,12 +18,34 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  // Reset offset on track change
+  // Load or reset per-track lyric sync offset on track change
   useEffect(() => {
-    setOffsetMs(0);
+    if (!current?.id) {
+      setOffsetMs(0);
+      return;
+    }
+    try {
+      const saved = sessionStorage.getItem(`nexa.lyricOffset.${current.id}`);
+      setOffsetMs(saved ? Number(saved) || 0 : 0);
+    } catch {
+      setOffsetMs(0);
+    }
   }, [current?.id]);
 
-  // Fetch lyrics whenever current track changes
+  const adjustOffset = (deltaMs: number | null) => {
+    setOffsetMs(prev => {
+      const next = deltaMs === null ? 0 : prev + deltaMs;
+      if (current?.id) {
+        try {
+          if (next === 0) sessionStorage.removeItem(`nexa.lyricOffset.${current.id}`);
+          else sessionStorage.setItem(`nexa.lyricOffset.${current.id}`, String(next));
+        } catch {}
+      }
+      return next;
+    });
+  };
+
+  // Fetch lyrics only when track identity changes (do NOT re-fetch mid-song if stream duration updates by 1s!)
   useEffect(() => {
     if (!current) {
       setResult(null);
@@ -34,7 +56,7 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
     const controller = new AbortController();
     setLoading(true);
 
-    fetchSyncedLyrics(current.title, current.artist, durationMs || current.durationMs, controller.signal)
+    fetchSyncedLyrics(current.title, current.artist, current.durationMs || durationMs, controller.signal)
       .then(data => {
         if (!controller.signal.aborted) {
           setResult(data);
@@ -49,7 +71,8 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
       });
 
     return () => controller.abort();
-  }, [current?.id, current?.title, current?.artist, current?.durationMs, durationMs]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.id, current?.title, current?.artist]);
 
   // Effective elapsed time with manual sync offset compensation
   const effectiveElapsed = Math.max(0, elapsed + offsetMs);
@@ -125,14 +148,14 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
         <div className="lyrics-offset-controls">
           <button
             type="button"
-            onClick={() => setOffsetMs(o => o - 1000)}
+            onClick={() => adjustOffset(-1000)}
             title="ขยับซับเร็วขึ้น 1 วินาที (หากเสียงร้องมาช้ากว่าซับ)"
           >
             -1s
           </button>
           <button
             type="button"
-            onClick={() => setOffsetMs(o => o - 500)}
+            onClick={() => adjustOffset(-500)}
             title="ขยับซับเร็วขึ้น 0.5 วินาที"
           >
             -0.5s
@@ -141,7 +164,7 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
             <button
               type="button"
               className="offset-reset"
-              onClick={() => setOffsetMs(0)}
+              onClick={() => adjustOffset(null)}
               title="รีเซ็ตการปรับแต่งเวลา"
             >
               {offsetMs > 0 ? `+${(offsetMs / 1000).toFixed(1)}s` : `${(offsetMs / 1000).toFixed(1)}s`} (Reset)
@@ -149,14 +172,14 @@ export default function LyricsView({ fullScreen = false }: LyricsViewProps) {
           )}
           <button
             type="button"
-            onClick={() => setOffsetMs(o => o + 500)}
+            onClick={() => adjustOffset(500)}
             title="ขยับซับช้าลง 0.5 วินาที (หากซับวิ่งล่วงหน้าไปก่อนเสียงร้อง)"
           >
             +0.5s
           </button>
           <button
             type="button"
-            onClick={() => setOffsetMs(o => o + 1000)}
+            onClick={() => adjustOffset(1000)}
             title="ขยับซับช้าลง 1 วินาที (หากซับวิ่งล่วงหน้าไปก่อนเสียงร้อง)"
           >
             +1s

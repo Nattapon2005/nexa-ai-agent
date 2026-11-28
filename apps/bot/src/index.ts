@@ -33,26 +33,37 @@ const ignoreIdle = new Map<string, number>();
 const streamProcesses = new Map<string, ChildProcess>();
 const streamAborts = new Map<string, AbortController>();
 const playbackSeq = new Map<string, number>();
+const stateSeqMap = new Map<string, number>();
 const activeResources = new Map<string, ReturnType<typeof createAudioResource>>();
 const syncTimers = new Map<string, ReturnType<typeof setInterval>>();
 
 const queueFor = (id: string) => { let q = queues.get(id); if (!q) { q = new GuildQueue(id); queues.set(id, q); } return q; };
 const nextSeq = (guildId: string) => { const next = (playbackSeq.get(guildId) ?? 0) + 1; playbackSeq.set(guildId, next); return next; };
-const publish = async (guildId: string) => {
+const buildWireState = (guildId: string, bumpSeq = true) => {
   const state = queueFor(guildId).state;
   const activeRes = activeResources.get(guildId);
   const serverNow = Date.now();
+  const prevSeq = stateSeqMap.get(guildId) ?? 0;
+  const stateSeq = bumpSeq ? prevSeq + 1 : prevSeq;
+  if (bumpSeq) stateSeqMap.set(guildId, stateSeq);
   const positionMs =
     state.current && activeRes && state.startedAt != null
       ? activeRes.playbackDuration
       : state.current && state.startedAt != null
         ? Math.max(0, (state.paused ? state.pausedAt ?? serverNow : serverNow) - state.startedAt)
         : 0;
-  const payload = JSON.stringify({ ...state, serverNow, positionMs });
-  await Promise.all([
-    redis.set(`nexa:state:${guildId}`, payload, "EX", 86400),
-    redis.publish(`nexa:events:${guildId}`, payload),
-  ]);
+  return { ...state, serverNow, positionMs, stateSeq };
+};
+const publish = async (guildId: string, broadcastEvent = true) => {
+  const payload = JSON.stringify(buildWireState(guildId, true));
+  if (broadcastEvent) {
+    await Promise.all([
+      redis.set(`nexa:state:${guildId}`, payload, "EX", 86400),
+      redis.publish(`nexa:events:${guildId}`, payload),
+    ]);
+  } else {
+    await redis.set(`nexa:state:${guildId}`, payload, "EX", 86400);
+  }
 };
 function serialized(guildId: string, work: () => Promise<void>): Promise<void> {
   const prior = locks.get(guildId) ?? Promise.resolve();
@@ -175,7 +186,7 @@ function connect(guildId: string, channelId: string, receive = false): AudioPlay
   }
   let player = players.get(guildId);
   if (!player) {
-    player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
+    player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause, maxMissedFrames: 250 } });
     player.on(AudioPlayerStatus.Playing, () => {
       const q = queueFor(guildId);
       const activeRes = activeResources.get(guildId);
@@ -272,16 +283,19 @@ function createLiveOpusTranscoder(guildId?: string): { stdin: Writable; stdout: 
     [
       "-hide_banner",
       "-loglevel", "error",
+      "-fflags", "+nobuffer",
       "-i", "pipe:0",
       "-vn",
+      "-threads", "2",
       "-c:a", "libopus",
       "-b:a", "160k",
       "-vbr", "on",
-      "-compression_level", "10",
+      "-compression_level", "5",
       "-frame_duration", "20",
       "-application", "audio",
       "-ar", "48000",
       "-ac", "2",
+      "-flush_packets", "1",
       "-f", "ogg",
       "pipe:1",
     ],
@@ -521,21 +535,19 @@ async function streamHlsPlaylistToOpus(
         stdin.write(buf);
       }
 
-      // Eagerly prefetch remaining HLS segments in batches of 6 before short-lived CDN URLs expire
-      const prefetched: Buffer[] = [];
-      const batchSize = 6;
+      // Stream remaining HLS segments smoothly in small batches with brief event-loop yields so 20ms UDP Opus frames never stutter
+      const batchSize = 2;
       for (let i = firstCount; i < segments.length; i += batchSize) {
         if (signal.aborted || child.killed) break;
         const batch = segments.slice(i, i + batchSize);
         const buffers = await Promise.all(batch.map(fetchSeg));
-        prefetched.push(...buffers);
-      }
-
-      for (const buf of prefetched) {
-        if (signal.aborted || child.killed) break;
-        if (!stdin.write(buf)) {
-          await new Promise<void>(r => stdin.once("drain", r));
+        for (const buf of buffers) {
+          if (signal.aborted || child.killed) break;
+          if (!stdin.write(buf)) {
+            await new Promise<void>(r => stdin.once("drain", r));
+          }
         }
+        await new Promise(r => setTimeout(r, 15));
       }
     } catch (err) {
       if (!signal.aborted) {
@@ -1843,7 +1855,7 @@ async function start(guildId: string, track: Track): Promise<void> {
     }
   }
 
-  const resource = createAudioResource(input, { inlineVolume: true, inputType });
+  const resource = createAudioResource(input, { inlineVolume: true, inputType, silencePaddingFrames: 5 });
   resource.volume?.setVolume(q.state.volume / 100);
   activeResources.set(guildId, resource);
 
@@ -1869,7 +1881,7 @@ async function start(guildId: string, track: Track): Promise<void> {
     q.state.startedAt = Date.now() - resource.playbackDuration;
     await publish(guildId);
 
-    // Real-time drift correction loop: keeps web progress bar & synced lyrics 100% locked to Discord audio!
+    // Low-overhead drift correction loop: refreshes Redis snapshot and only broadcasts SSE when drift > 900ms
     const existingSync = syncTimers.get(guildId);
     if (existingSync) clearInterval(existingSync);
     const driftTimer = setInterval(() => {
@@ -1882,15 +1894,14 @@ async function start(guildId: string, track: Track): Promise<void> {
       const actualMs = resource.playbackDuration;
       if (q.state.startedAt == null) {
         q.state.startedAt = Date.now() - actualMs;
-        void publish(guildId).catch(() => undefined);
+        void publish(guildId, true).catch(() => undefined);
         return;
       }
       const displayedMs = Date.now() - q.state.startedAt;
-      if (Math.abs(actualMs - displayedMs) > 300) {
-        q.state.startedAt = Date.now() - actualMs;
-        void publish(guildId).catch(() => undefined);
-      }
-    }, 1000);
+      const driftMs = Math.abs(actualMs - displayedMs);
+      q.state.startedAt = Date.now() - actualMs;
+      void publish(guildId, driftMs > 900).catch(() => undefined);
+    }, 3000);
     syncTimers.set(guildId, driftTimer);
 
     try {
@@ -3099,13 +3110,13 @@ subscriber.on("message", (_channel: string, raw: string) => {
       streamAborts.get(command.guildId)?.abort();
     }
     void serialized(command.guildId, async () => {
-      let result: {ok:boolean; error?:string; state?:PlayerState};
+      let result: {ok:boolean; error?:string; state?: ReturnType<typeof buildWireState>};
       try {
         await execute(command);
-        result = {ok:true, state: queueFor(command.guildId).state};
+        result = {ok:true, state: buildWireState(command.guildId, false)};
       } catch (error) {
         console.error(error);
-        result = {ok:false, error:error instanceof Error ? error.message : "Playback failed", state: queueFor(command.guildId).state};
+        result = {ok:false, error:error instanceof Error ? error.message : "Playback failed", state: buildWireState(command.guildId, false)};
       }
       if (command.requestId) {
         const key = "nexa:result:" + command.requestId;

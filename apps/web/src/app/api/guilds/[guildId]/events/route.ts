@@ -29,9 +29,24 @@ export async function GET(request: Request, {params}:{params:Promise<{guildId:st
         if (!raw) return JSON.stringify(base);
         try {
           const parsed = JSON.parse(raw);
+          const now = Date.now();
+          let positionMs = parsed?.positionMs;
+          if (
+            parsed?.current &&
+            !parsed?.paused &&
+            parsed?.startedAt != null &&
+            typeof positionMs === "number" &&
+            typeof parsed?.serverNow === "number"
+          ) {
+            const elapsedSinceSave = Math.max(0, now - parsed.serverNow);
+            const maxDur = Number(parsed.current.durationMs ?? 0);
+            positionMs = maxDur > 0 ? Math.min(maxDur, positionMs + elapsedSinceSave) : positionMs + elapsedSinceSave;
+          }
           return JSON.stringify({
             ...base,
             ...parsed,
+            serverNow: now,
+            ...(typeof positionMs === "number" ? { positionMs } : {}),
             upcoming: Array.isArray(parsed?.upcoming) ? parsed.upcoming : [],
             previous: Array.isArray(parsed?.previous) ? parsed.previous : [],
           });
@@ -48,11 +63,12 @@ export async function GET(request: Request, {params}:{params:Promise<{guildId:st
         await subscriber.subscribe(channel);
         const snapshot = await redis.get("nexa:state:" + guildId);
         if (!receivedLive) send(snapshot ?? "");
+        // Send lightweight SSE comment heartbeat instead of re-sending stale Redis snapshots every 5s!
         if (!closed) timer = setInterval(() => {
-          void redis.get("nexa:state:" + guildId)
-            .then(current => send(current ?? ""))
-            .catch(finish);
-        },5000);
+          if (!closed) {
+            try { controller.enqueue(encoder.encode(": keepalive\n\n")); } catch { finish(); }
+          }
+        }, 15000);
       } catch { finish(); }
     },
     cancel() { cleanup(); }

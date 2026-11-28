@@ -13,9 +13,14 @@ import { type BrowserPlayerAction } from "./PersonalPlayer";
 type WirePlayerState = Partial<PlayerState> & {
   serverNow?: number;
   positionMs?: number;
+  stateSeq?: number;
 };
 
-function normalizePlayerState(guildId: string, raw: WirePlayerState | null | undefined): PlayerState | null {
+function normalizePlayerState(
+  guildId: string,
+  raw: WirePlayerState | null | undefined,
+  prev?: PlayerState | null,
+): PlayerState | null {
   if (!raw) return null;
   const localNow = Date.now();
   let startedAt = raw.startedAt ?? null;
@@ -28,6 +33,27 @@ function normalizePlayerState(guildId: string, raw: WirePlayerState | null | und
     const skew = localNow - raw.serverNow;
     if (startedAt != null) startedAt += skew;
     if (pausedAt != null) pausedAt += skew;
+  }
+
+  // Anti-jitter monotonic lock: prevent minor SSE/HTTP latency variance from jumping the timer backwards or forwards!
+  if (
+    prev?.current &&
+    raw.current &&
+    prev.current.id === raw.current.id &&
+    !prev.paused &&
+    !raw.paused &&
+    prev.startedAt != null &&
+    startedAt != null
+  ) {
+    const prevElapsed = Math.max(0, localNow - prev.startedAt);
+    const nextElapsed = Math.max(0, localNow - startedAt);
+    const diff = nextElapsed - prevElapsed;
+    // Ignore backward jitter up to 1.5s (unless track genuinely restarted near 0:00) and small forward jitter < 0.8s
+    if (nextElapsed >= 2500 && diff < 0 && diff > -1500) {
+      startedAt = prev.startedAt;
+    } else if (diff > 0 && diff < 800) {
+      startedAt = Math.round(prev.startedAt * 0.7 + startedAt * 0.3);
+    }
   }
 
   return {
@@ -214,6 +240,7 @@ export default function Dashboard({
   const [volume, setVolume] = useState(70);
   const [now, setNow] = useState(Date.now());
   const commandSeqRef = useRef(0);
+  const lastStateSeqRef = useRef(0);
   const voiceRef = useRef<{ abort: () => void } | null>(null);
 
   useEffect(() => {
@@ -248,7 +275,7 @@ export default function Dashboard({
   useEffect(() => { setVolume(state?.volume ?? 70); }, [state?.volume]);
   useEffect(() => {
     if (!state?.current || state.paused) return;
-    const timer = setInterval(() => setNow(Date.now()), 500);
+    const timer = setInterval(() => setNow(Date.now()), 100);
     return () => clearInterval(timer);
   }, [state?.current?.id, state?.paused]);
 
@@ -308,6 +335,7 @@ export default function Dashboard({
 
   function selectGuild(id: string) {
     if (id === guildId) return;
+    lastStateSeqRef.current = 0;
     setGuildId(id);
     setState(null);
     setConnected(false);
@@ -315,13 +343,24 @@ export default function Dashboard({
     try { sessionStorage.setItem("nexa.guild", id); } catch {}
   }
 
+  const applyIncomingWireState = useCallback((targetGuildId: string, incoming: WirePlayerState | null | undefined) => {
+    if (!incoming) return;
+    if (typeof incoming.stateSeq === "number" && incoming.stateSeq > 0) {
+      if (incoming.stateSeq < lastStateSeqRef.current) return;
+      lastStateSeqRef.current = incoming.stateSeq;
+    }
+    setNow(Date.now());
+    setState(prev => normalizePlayerState(targetGuildId, incoming, prev));
+  }, []);
+
   const personalMode = !adminMode && (tab === "Music" || tab === "Dashboard") && musicMode === "browser";
   useEffect(() => {
     if (!guildId) { setConnected(false); return; }
+    lastStateSeqRef.current = 0;
     let poll: ReturnType<typeof setInterval> | undefined;
     const syncState = () => fetch(`/api/guilds/${guildId}/state`, { cache: "no-store" })
       .then(response => response.ok ? response.json() : Promise.reject())
-      .then(data => setState(normalizePlayerState(guildId, data)))
+      .then(data => applyIncomingWireState(guildId, data))
       .catch(() => undefined);
     const events = new EventSource(`/api/guilds/${guildId}/events`);
     events.onopen = () => {
@@ -331,17 +370,17 @@ export default function Dashboard({
     events.onerror = () => {
       setConnected(false);
       void syncState();
-      if (!poll) poll = setInterval(syncState, 2000);
+      if (!poll) poll = setInterval(syncState, 2500);
     };
     events.onmessage = event => {
-      try { setState(normalizePlayerState(guildId, JSON.parse(event.data))); } catch {}
+      try { applyIncomingWireState(guildId, JSON.parse(event.data)); } catch {}
     };
     void syncState();
     return () => {
       events.close();
       if (poll) clearInterval(poll);
     };
-  }, [guildId]);
+  }, [guildId, applyIncomingWireState]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -394,9 +433,9 @@ export default function Dashboard({
       const data = await response.json() as { ok?: boolean; error?: string; state?: WirePlayerState };
       if (!response.ok) {
         setNotice(data.error ?? "Command failed");
-        if (data.state && seq === commandSeqRef.current) setState(normalizePlayerState(guildId, data.state));
+        if (data.state && seq === commandSeqRef.current) applyIncomingWireState(guildId, data.state);
       } else if (data.state && seq === commandSeqRef.current) {
-        setState(normalizePlayerState(guildId, data.state));
+        applyIncomingWireState(guildId, data.state);
         if (action === "join_channel") setNotice("เชื่อมต่อห้องเสียงเรียบร้อยแล้ว");
       }
     } catch {
