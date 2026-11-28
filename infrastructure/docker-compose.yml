@@ -13,6 +13,11 @@ services:
       mysql: {condition: service_healthy}
       redis: {condition: service_healthy}
     profiles: ["app"]
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    restart: unless-stopped
+    ports: ["4416:4416"]
+    profiles: ["app"]
   bot:
     build:
       context: ..
@@ -21,9 +26,11 @@ services:
     environment:
       DATABASE_URL: mysql://nexa:nexa_dev_password@mysql:3306/nexa
       REDIS_URL: redis://redis:6379
+      YT_POT_PROVIDER_URL: http://bgutil-provider:4416
     depends_on:
       mysql: {condition: service_healthy}
       redis: {condition: service_healthy}
+      bgutil-provider: {condition: service_started}
     profiles: ["app"]
   bot-rust:
     build:

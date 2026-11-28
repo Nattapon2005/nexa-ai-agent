@@ -649,6 +649,321 @@ async function fetchSoundCloudFullStream(
   }
 }
 
+async function streamUrlToOggOpus(
+  audioUrl: string,
+  guildId: string,
+  signal: AbortSignal,
+  headers?: Record<string, string>,
+): Promise<{ stream: Readable; inputType: StreamType } | null> {
+  const reqHeaders = { "User-Agent": BROWSER_UA, ...(headers ?? {}) };
+  const res = await fetch(audioUrl, {
+    headers: reqHeaders,
+    signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(12_000)]) : signal,
+  });
+  if (!res.ok || !res.body) return null;
+
+  const { stdin, stdout, child } = createLiveOpusTranscoder(guildId);
+  const reader = res.body.getReader();
+
+  void (async () => {
+    try {
+      while (!signal.aborted && !child.killed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          if (!stdin.write(Buffer.from(value))) {
+            await new Promise<void>(r => stdin.once("drain", r));
+          }
+        }
+      }
+    } catch {
+      // stream aborted or ended
+    } finally {
+      try { reader.releaseLock(); } catch {}
+      try { stdin.end(); } catch {}
+    }
+  })();
+
+  let gotAudio = false;
+  await new Promise<void>(resolve => {
+    let buffered = 0;
+    let settled = false;
+    const done = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const timer = setTimeout(done, 3000);
+    const onData = (chunk: Buffer) => {
+      buffered += chunk.length;
+      if (buffered >= 16 * 1024) {
+        gotAudio = true;
+        clearTimeout(timer);
+        child.stdout?.off("data", onData);
+        done();
+      }
+    };
+    child.stdout?.on("data", onData);
+    child.once("close", () => {
+      clearTimeout(timer);
+      done();
+    });
+    child.once("error", () => {
+      clearTimeout(timer);
+      done();
+    });
+  });
+
+  if (!gotAudio) {
+    try { child.kill("SIGKILL"); } catch {}
+    return null;
+  }
+
+  return { stream: stdout, inputType: StreamType.OggOpus };
+}
+
+function parseBiliDurationToMs(durText?: string | number): number {
+  if (typeof durText === "number") return durText > 0 ? durText * 1000 : 0;
+  if (!durText) return 0;
+  const parts = durText.trim().split(":").map(Number);
+  if (!parts.length || parts.some(n => Number.isNaN(n))) return 0;
+  return parts.reduce((acc, n) => acc * 60 + n, 0) * 1000;
+}
+
+async function fetchBilibiliFullStream(
+  track: Track,
+  cleanTitle: string,
+  guildId: string,
+  signal: AbortSignal,
+): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
+  const biliHeaders = {
+    "User-Agent": BROWSER_UA,
+    Referer: "https://www.bilibili.com/",
+    Cookie: "buvid3=nexa-music-bot-id",
+  };
+
+  try {
+    let chosenBvid = track.id.startsWith("bili-") ? track.id.slice(5) : "";
+    let chosenTitle = track.title;
+    let chosenDurationMs = track.durationMs || 0;
+
+    if (!chosenBvid) {
+      const hyphenParts = track.title
+        .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+        .split(/[-–—]/)
+        .map(s => s.trim())
+        .filter(s => s.length >= 2);
+      const songOnly = hyphenParts.length >= 2 ? hyphenParts[hyphenParts.length - 1]! : "";
+      const queries = [cleanTitle];
+      if (songOnly && songOnly.toLowerCase() !== cleanTitle.toLowerCase()) {
+        queries.push(songOnly);
+      }
+
+      type BiliItem = { bvid?: string; title?: string; author?: string; duration?: string };
+      const allItems: BiliItem[] = [];
+      for (const q of queries) {
+        if (signal.aborted) return null;
+        const sr = await fetch(
+          `https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(q)}&page=1&page_size=8`,
+          {
+            headers: biliHeaders,
+            signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+          },
+        );
+        if (!sr.ok) continue;
+        const sd = (await sr.json()) as { code?: number; data?: { result?: BiliItem[] } };
+        if (sd.code === 0 && Array.isArray(sd.data?.result)) {
+          allItems.push(...sd.data.result);
+        }
+        if (allItems.length >= 5) break;
+      }
+
+      const seen = new Set<string>();
+      const scored = allItems
+        .filter(v => {
+          if (!v.bvid || seen.has(v.bvid)) return false;
+          seen.add(v.bvid);
+          const durMs = parseBiliDurationToMs(v.duration);
+          return durMs >= 60_000 && durMs <= 600_000;
+        })
+        .map(v => {
+          const strippedTitle = (v.title ?? "").replace(/<[^>]+>/g, "").trim();
+          const durMs = parseBiliDurationToMs(v.duration);
+          const penalty = scoreSoundCloudCandidate(
+            { title: strippedTitle, duration: durMs, user: { username: v.author ?? "" } },
+            track.title,
+            track.artist,
+            track.durationMs,
+          );
+          return { bvid: v.bvid!, title: strippedTitle, durationMs: durMs, penalty };
+        })
+        .sort((a, b) => a.penalty - b.penalty);
+
+      const best = scored[0];
+      if (!best || best.penalty >= 85) return null;
+      chosenBvid = best.bvid;
+      chosenTitle = best.title;
+      chosenDurationMs = best.durationMs;
+    }
+
+    const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(chosenBvid)}`, {
+      headers: biliHeaders,
+      signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+    });
+    if (!viewRes.ok) return null;
+    const viewData = (await viewRes.json()) as { data?: { cid?: number; duration?: number } };
+    const cid = viewData.data?.cid;
+    if (!cid) return null;
+    if (viewData.data?.duration) chosenDurationMs = viewData.data.duration * 1000;
+
+    const playRes = await fetch(
+      `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(chosenBvid)}&cid=${cid}&fnval=16`,
+      {
+        headers: biliHeaders,
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+      },
+    );
+    if (!playRes.ok) return null;
+    const playData = (await playRes.json()) as {
+      data?: { dash?: { audio?: Array<{ baseUrl?: string; backupUrl?: string[]; bandwidth?: number }> } };
+    };
+    const audioTracks = (playData.data?.dash?.audio ?? [])
+      .filter(a => a.baseUrl)
+      .sort((a, b) => (b.bandwidth ?? 0) - (a.bandwidth ?? 0));
+    const bestAudio = audioTracks[0];
+    if (!bestAudio?.baseUrl) return null;
+
+    const candidateUrls = [bestAudio.baseUrl, ...(bestAudio.backupUrl ?? [])];
+    for (const audioUrl of candidateUrls.slice(0, 2)) {
+      if (signal.aborted) return null;
+      const streamed = await streamUrlToOggOpus(audioUrl, guildId, signal, biliHeaders);
+      if (streamed) {
+        console.log(`[bot] Playing full-length Bilibili DASH audio "${chosenTitle}" (${chosenBvid}, ${Math.round(chosenDurationMs / 1000)}s)`);
+        return { ...streamed, durationMs: chosenDurationMs || undefined };
+      }
+    }
+    return null;
+  } catch (err) {
+    if (!signal.aborted) {
+      console.warn(`[bot] Bilibili fallback failed for "${track.title}":`, err instanceof Error ? err.message : err);
+    }
+    return null;
+  }
+}
+
+async function fetchAudiusFullStream(
+  track: Track,
+  cleanTitle: string,
+  guildId: string,
+  signal: AbortSignal,
+): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
+  try {
+    const sr = await fetch(
+      `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(cleanTitle)}&app_name=nexa`,
+      {
+        headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+      },
+    );
+    if (!sr.ok) return null;
+    const sd = (await sr.json()) as {
+      data?: Array<{ id?: string; title?: string; duration?: number; is_streamable?: boolean; user?: { name?: string; is_verified?: boolean } }>;
+    };
+    const candidates = (sd.data ?? [])
+      .filter(t => t.id && t.title && t.is_streamable !== false && (t.duration ?? 0) >= 60 && (t.duration ?? 0) <= 600)
+      .map(t => ({
+        id: t.id!,
+        title: t.title!,
+        durationMs: (t.duration ?? 0) * 1000,
+        penalty: scoreSoundCloudCandidate(
+          { title: t.title!, duration: (t.duration ?? 0) * 1000, user: { username: t.user?.name, verified: t.user?.is_verified } },
+          track.title,
+          track.artist,
+          track.durationMs,
+        ),
+      }))
+      .sort((a, b) => a.penalty - b.penalty);
+
+    const best = candidates[0];
+    if (!best || best.penalty >= 85) return null;
+
+    const streamed = await streamUrlToOggOpus(
+      `https://api.audius.co/v1/tracks/${encodeURIComponent(best.id)}/stream?app_name=nexa`,
+      guildId,
+      signal,
+    );
+    if (!streamed) return null;
+    console.log(`[bot] Playing full-length Audius stream "${best.title}" (${Math.round(best.durationMs / 1000)}s)`);
+    return { ...streamed, durationMs: best.durationMs || undefined };
+  } catch (err) {
+    if (!signal.aborted) {
+      console.warn(`[bot] Audius fallback failed for "${track.title}":`, err instanceof Error ? err.message : err);
+    }
+    return null;
+  }
+}
+
+async function fetchJioSaavnFullStream(
+  track: Track,
+  cleanTitle: string,
+  guildId: string,
+  signal: AbortSignal,
+): Promise<{ stream: Readable; inputType: StreamType; durationMs?: number } | null> {
+  try {
+    const sr = await fetch(
+      `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&cc=in&includeMetaTags=1&q=${encodeURIComponent(cleanTitle)}&n=6`,
+      {
+        headers: { "User-Agent": BROWSER_UA, Referer: "https://www.jiosaavn.com/" },
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
+      },
+    );
+    if (!sr.ok) return null;
+    const sd = (await sr.json()) as {
+      results?: Array<{ song?: string; primary_artists?: string; singers?: string; duration?: string; encrypted_media_url?: string }>;
+    };
+    const candidates = (sd.results ?? [])
+      .filter(r => r.song && r.encrypted_media_url && Number(r.duration ?? 0) >= 60 && Number(r.duration ?? 0) <= 600)
+      .map(r => {
+        const durMs = Number(r.duration ?? 0) * 1000;
+        const artistName = r.primary_artists || r.singers || "";
+        return {
+          title: r.song!,
+          durationMs: durMs,
+          enc: r.encrypted_media_url!,
+          penalty: scoreSoundCloudCandidate(
+            { title: r.song!, duration: durMs, publisher_metadata: { artist: artistName }, user: { username: artistName, verified: true } },
+            track.title,
+            track.artist,
+            track.durationMs,
+          ),
+        };
+      })
+      .sort((a, b) => a.penalty - b.penalty);
+
+    const best = candidates[0];
+    if (!best || best.penalty >= 85) return null;
+
+    const authRes = await fetch(
+      `https://www.jiosaavn.com/api.php?__call=song.generateAuthToken&url=${encodeURIComponent(best.enc)}&bitrate=160&api_version=4&_format=json&ctx=web6dot0&_marker=0`,
+      {
+        headers: { "User-Agent": BROWSER_UA, Referer: "https://www.jiosaavn.com/" },
+        signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500),
+      },
+    );
+    if (!authRes.ok) return null;
+    const auth = (await authRes.json()) as { status?: string; auth_url?: string };
+    if (auth.status !== "success" || !auth.auth_url) return null;
+
+    const streamed = await streamUrlToOggOpus(auth.auth_url, guildId, signal, { Referer: "https://www.jiosaavn.com/" });
+    if (!streamed) return null;
+    console.log(`[bot] Playing full-length JioSaavn stream "${best.title}" (${Math.round(best.durationMs / 1000)}s)`);
+    return { ...streamed, durationMs: best.durationMs || undefined };
+  } catch {
+    return null;
+  }
+}
+
 let cachedYtVisitorData = "";
 let cachedYtVisitorExpires = 0;
 let lastYtCloudIpBlockAt = 0;
@@ -1053,9 +1368,18 @@ async function fetchYtDlpExactStream(
   signal: AbortSignal,
 ): Promise<{ stream: Readable; inputType: StreamType } | null> {
   const cookiesPath = getYtCookiesPath();
-  // Skip slow yt-dlp spawn only when this server IP was recently bot-challenged by YouTube and no cookies are configured
-  if (!cookiesPath && Date.now() - lastYtCloudIpBlockAt < 120_000) {
+  const potProviderUrl = process.env.YT_POT_PROVIDER_URL?.trim();
+  const ytProxy = process.env.YT_PROXY?.trim();
+  // Skip slow yt-dlp spawn only when IP was recently bot-challenged and no cookies, PO Token provider, or proxy is configured
+  if (!cookiesPath && !potProviderUrl && !ytProxy && Date.now() - lastYtCloudIpBlockAt < 120_000) {
     return null;
+  }
+
+  const extractorArgs = [
+    cookiesPath ? "youtube:player_client=web,mweb,tv" : potProviderUrl ? "youtube:player_client=web,mweb,ios" : "youtube:player_client=ios,android_vr",
+  ];
+  if (potProviderUrl) {
+    extractorArgs.push(`youtubepot-bgutilhttp:base_url=${potProviderUrl}`);
   }
 
   const ytdlpArgs = [
@@ -1066,13 +1390,16 @@ async function fetchYtDlpExactStream(
     "--no-part",
     "--force-ipv4",
     "--js-runtimes", "node",
-    "--extractor-args", cookiesPath ? "youtube:player_client=web,mweb,tv" : "youtube:player_client=ios,android_vr",
+    "--extractor-args", extractorArgs.join(";"),
     "--buffer-size", "64K",
-    "-f", "bestaudio[acodec=opus][ext=webm]/251/250/249",
+    "-f", "bestaudio[acodec=opus][ext=webm]/251/250/249/bestaudio",
     "-o", "-",
   ];
   if (cookiesPath) {
     ytdlpArgs.push("--cookies", cookiesPath);
+  }
+  if (ytProxy) {
+    ytdlpArgs.push("--proxy", ytProxy);
   }
   ytdlpArgs.push(streamUrl || `https://www.youtube.com/watch?v=${videoId}`);
 
@@ -1220,8 +1547,22 @@ async function fetchVerifiedOfficialFallbackStream(
   }
 
   // 2. Full-length Original Song on SoundCloud (blocks covers, remixes, 3Cha/DJ edits; plays full track from 0:00)
-  const scFull = await fetchSoundCloudFullStream(track, cleanTitle, guildId, volumePercent, signal);
-  if (scFull || signal.aborted) return scFull;
+  if (!track.id.startsWith("bili-")) {
+    const scFull = await fetchSoundCloudFullStream(track, cleanTitle, guildId, volumePercent, signal);
+    if (scFull || signal.aborted) return scFull;
+  }
+
+  // 2b. Full-length Original Song on Bilibili DASH (huge Thai/Asian/Anime/Live Session catalog, never geo-blocked!)
+  const biliFull = await fetchBilibiliFullStream(track, cleanTitle, guildId, signal);
+  if (biliFull || signal.aborted) return biliFull;
+
+  // 2c. Full-length Original Song on Audius (open free MP3 streaming API)
+  const audiusFull = await fetchAudiusFullStream(track, cleanTitle, guildId, signal);
+  if (audiusFull || signal.aborted) return audiusFull;
+
+  // 2d. Full-length Original Song on JioSaavn (160kbps AAC when accessible)
+  const saavnFull = await fetchJioSaavnFullStream(track, cleanTitle, guildId, signal);
+  if (saavnFull || signal.aborted) return saavnFull;
 
   // 3. Guaranteed Official Studio Safety Net (Apple iTunes -> Deezer) so Discord always outputs real studio audio!
   // Build prioritized search terms so collab/session titles (e.g. "Artist A x Artist B - Song [SESSION]") still find the studio release.
@@ -1558,9 +1899,11 @@ async function execute(command: MusicCommand): Promise<void> {
       const verified = command.requestId
         ? (command.track.source === "youtube" && /^[\w-]{11}$/.test(command.track.id)
           ? { ...command.track, streamUrl: `https://www.youtube.com/watch?v=${command.track.id}` }
-          : (command.track.source === "itunes-preview" && command.track.streamUrl.startsWith("https://")
+          : (command.track.source === "youtube" && /^(sc-|bili-)/.test(command.track.id) && command.track.streamUrl.startsWith("https://")
             ? { ...command.track }
-            : await lookupTrack(command.track.id, command.track.source)))
+            : (command.track.source === "itunes-preview" && command.track.streamUrl.startsWith("https://")
+              ? { ...command.track }
+              : await lookupTrack(command.track.id, command.track.source))))
         : command.track;
       if (!verified) throw new Error("Track unavailable");
       verified.requestedBy = command.userId;

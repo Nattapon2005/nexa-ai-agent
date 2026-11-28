@@ -501,11 +501,13 @@ export async function youtubeTrack(id: string): Promise<Track | null> {
     } catch {}
   }
 
-  // 2. yt-dlp metadata lookup (supports cookies when configured)
+  // 2. yt-dlp metadata lookup (supports cookies & proxy when configured)
   try {
     const args = ["--no-playlist", "--dump-single-json", "--skip-download", "--no-warnings", "--no-check-certificates"];
     const cookies = getYtCookiesPath();
     if (cookies) args.push("--cookies", cookies);
+    const ytProxy = process.env.YT_PROXY?.trim();
+    if (ytProxy) args.push("--proxy", ytProxy);
     args.push(url);
     const {stdout} = await execFileAsync(ytDlpPath(), args, {timeout:4500,maxBuffer:2_000_000,windowsHide:true});
     const item = JSON.parse(stdout) as {id?:string;title?:string;uploader?:string;thumbnail?:string;duration?:number;live_status?:string};
@@ -757,6 +759,62 @@ export async function resolveTrack(input: string): Promise<Track | null> {
     if (!appleTrack) return null;
     const ytMatch = (await searchYouTubeTracks(`${appleTrack.artist} ${appleTrack.title} Official Audio`, 2))[0];
     return ytMatch ?? appleTrack;
+  }
+  if (["soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"].includes(url.hostname.toLowerCase())) {
+    try {
+      const oembedRes = await fetch(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(url.toString())}`, {
+        signal: AbortSignal.timeout(3500),
+      });
+      if (oembedRes.ok) {
+        const data = (await oembedRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
+        if (data.title) {
+          const ytMatch = (await searchYouTubeTracks(`${data.title} ${data.author_name ?? ""}`.trim(), 2))[0];
+          if (ytMatch) return ytMatch;
+          return {
+            id: `sc-${Buffer.from(url.pathname).toString("base64url").slice(0, 16)}`,
+            title: data.title,
+            artist: data.author_name ?? "SoundCloud",
+            artwork: data.thumbnail_url ?? null,
+            durationMs: 210_000,
+            streamUrl: url.toString(),
+            requestedBy: "",
+            source: "youtube",
+          };
+        }
+      }
+    } catch {}
+  }
+  if (["bilibili.com", "www.bilibili.com", "m.bilibili.com"].includes(url.hostname.toLowerCase())) {
+    const bvid = url.pathname.match(/(BV[\w]+)/i)?.[1];
+    if (bvid) {
+      try {
+        const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            Referer: "https://www.bilibili.com/",
+            Cookie: "buvid3=nexa-music-bot-id",
+          },
+          signal: AbortSignal.timeout(3500),
+        });
+        if (viewRes.ok) {
+          const data = (await viewRes.json()) as {
+            data?: { title?: string; owner?: { name?: string }; pic?: string; duration?: number };
+          };
+          if (data.data?.title) {
+            return {
+              id: `bili-${bvid}`,
+              title: data.data.title,
+              artist: data.data.owner?.name ?? "Bilibili",
+              artwork: data.data.pic?.replace(/^http:/, "https:") ?? null,
+              durationMs: Math.round((data.data.duration ?? 0) * 1000) || 210_000,
+              streamUrl: `https://www.bilibili.com/video/${bvid}`,
+              requestedBy: "",
+              source: "youtube",
+            };
+          }
+        }
+      } catch {}
+    }
   }
   return null;
 }
