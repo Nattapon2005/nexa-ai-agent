@@ -95,7 +95,7 @@ export function youtubeVideoId(input: string): string | null {
 function cleanSongTitleForLookup(title: string): string {
   return (
     title
-      .replace(/\(.*?\)|\[.*?\]/g, " ")
+      .replace(/\(.*?\)|\[.*?\]|「.*?」|『.*?』|【.*?】|（.*?）/g, " ")
       .replace(/\|.*$/g, " ")
       .replace(/\b(official\s*(music\s*)?video|mv|m\/v|lyrics?|audio|hd|4k|visualizer)\b/gi, " ")
       .replace(/[-–—]+/g, " ")
@@ -108,7 +108,7 @@ async function lookupDurationByTitle(rawTitle: string): Promise<number> {
   const q = cleanSongTitleForLookup(rawTitle);
   if (!q) return 0;
   const hyphenParts = rawTitle
-    .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+    .replace(/\(.*?\)|\[.*?\]|「.*?」|『.*?』|【.*?】|（.*?）|\|.*$/g, " ")
     .split(/[-–—]/)
     .map(s => s.trim())
     .filter(s => s.length >= 2);
@@ -277,16 +277,18 @@ export function scoreSoundCloudCandidate(
     /\b(live|concert|session|acoustic|unplugged|piano\s+ver|guitar\s+ver)\b|แสดงสด|คอนเสิร์ต|อะคูสติก/i;
 
   let penalty = 0;
+  const targetHasCjk = /[\u4e00-\u9fff]/.test(fullTarget);
   if (!hardVariantPattern.test(fullTarget)) {
     if (hardVariantPattern.test(candTitle)) return 999;
     if (hardVariantPattern.test(candUser) && !candidate.user?.verified) return 999;
 
-    const brackets = candidate.title.toLowerCase().match(/\[(.*?)\]|\((.*?)\)/g) ?? [];
+    const brackets = candidate.title.toLowerCase().match(/\[(.*?)\]|\((.*?)\)|【(.*?)】|「(.*?)」|『(.*?)』|（(.*?)）/g) ?? [];
     for (const b of brackets) {
       const inner = normalizeScTokensText(b.slice(1, -1)).trim();
       if (
         inner &&
-        !/official|audio|video|mv|m\/v|lyric|visual|original|remaster|ost|melt|live|session/i.test(inner) &&
+        !/official|audio|video|mv|m\/v|lyric|visual|original|remaster|ost|melt|live|session|中字|中泰|双语|音译|歌词|泰文|ซับไทย|เนื้อเพลง|แปลไทย/i.test(inner) &&
+        !( !targetHasCjk && /[\u4e00-\u9fff]/.test(inner) ) &&
         !fullTarget.includes(inner)
       ) {
         penalty += 35;
@@ -332,7 +334,7 @@ export function scoreSoundCloudCandidate(
   );
 
   const titleOnlyTokens = normalizeScTokensText(targetTitle)
-    .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+    .replace(/\(.*?\)|\[.*?\]|「.*?」|『.*?』|【.*?】|（.*?）|\|.*$/g, " ")
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .split(/\s+/)
     .filter(t => t.length >= 2 && !safeIgnore.has(t));
@@ -346,15 +348,16 @@ export function scoreSoundCloudCandidate(
   const artistTokens = rawArtistClean
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .split(/\s+/)
-    .filter(t => t.length >= 2 && !safeIgnore.has(t));
+    .filter(t => t.length >= 2 && !safeIgnore.has(t) && t !== "และ");
 
   const candTokens = candTitle
+    .replace(/「.*?」|『.*?』|【.*?】/g, " ")
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .split(/\s+/)
     .filter(Boolean);
   const candFull = `${candTitle} ${candUser} ${candPubArtist}`;
 
-  const titleNoBrackets = targetTitle.replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ");
+  const titleNoBrackets = targetTitle.replace(/\(.*?\)|\[.*?\]|「.*?」|『.*?』|【.*?】|（.*?）|\|.*$/g, " ");
   const hyphenParts = titleNoBrackets
     .split(/[-–—]/)
     .map(s => s.trim())
@@ -391,6 +394,8 @@ export function scoreSoundCloudCandidate(
   let extraWords = 0;
   for (const tok of candTokens) {
     if (tok.length < 2 || safeIgnore.has(tok)) continue;
+    // Do not penalize CJK subtitle/translation tags on Bilibili when target song is non-CJK
+    if (!targetHasCjk && /[\u4e00-\u9fff]/.test(tok)) continue;
     if (!targetTokens.has(tok) && ![...targetTokens].some(t => t.includes(tok) || tok.includes(t))) {
       extraWords++;
     }

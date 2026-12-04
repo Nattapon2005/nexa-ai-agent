@@ -617,7 +617,7 @@ async function fetchSoundCloudFullStream(
           : cleanTitle;
 
       const hyphenParts = track.title
-        .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+        .replace(/\(.*?\)|\[.*?\]|「.*?」|『.*?』|【.*?】|（.*?）|\|.*$/g, " ")
         .split(/[-–—]/)
         .map(s => s.trim())
         .filter(s => s.length >= 2);
@@ -861,34 +861,47 @@ async function fetchBilibiliFullStream(
 
     if (!chosenBvid) {
       const hyphenParts = track.title
-        .replace(/\(.*?\)|\[.*?\]|\|.*$/g, " ")
+        .replace(/\(.*?\)|\[.*?\]|「.*?」|『.*?』|【.*?】|（.*?）|\|.*$/g, " ")
         .split(/[-–—]/)
         .map(s => s.trim())
         .filter(s => s.length >= 2);
+      const primaryArtist = track.artist
+        .replace(/\s*-\s*topic$/i, "")
+        .replace(/vevo$/i, "")
+        .replace(/\bofficial(?:\s*channel)?\b/gi, "")
+        .split(/\s+(?:และ|&|x|×|,)\s+/i)[0]
+        ?.trim() ?? "";
       const songOnly = hyphenParts.length >= 2 ? hyphenParts[hyphenParts.length - 1]! : "";
-      const queries = [cleanTitle];
-      if (songOnly && songOnly.toLowerCase() !== cleanTitle.toLowerCase()) {
-        queries.push(songOnly);
-      }
+      const queries = Array.from(
+        new Set(
+          [
+            cleanTitle,
+            songOnly && primaryArtist && !/^youtube$/i.test(primaryArtist) ? `${primaryArtist} ${songOnly}`.trim() : "",
+            songOnly,
+          ].filter(Boolean),
+        ),
+      );
 
       type BiliItem = { bvid?: string; title?: string; author?: string; duration?: string };
-      const allItems: BiliItem[] = [];
-      for (const q of queries) {
-        if (signal.aborted) return null;
-        const sr = await fetch(
-          `https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(q)}&page=1&page_size=8`,
-          {
-            headers: biliHeaders,
-            signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
-          },
-        );
-        if (!sr.ok) continue;
-        const sd = (await sr.json()) as { code?: number; data?: { result?: BiliItem[] } };
-        if (sd.code === 0 && Array.isArray(sd.data?.result)) {
-          allItems.push(...sd.data.result);
-        }
-        if (allItems.length >= 5) break;
-      }
+      const batches = await Promise.all(
+        queries.map(async q => {
+          try {
+            const sr = await fetch(
+              `https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(q)}&page=1&page_size=8`,
+              {
+                headers: biliHeaders,
+                signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+              },
+            );
+            if (!sr.ok) return [] as BiliItem[];
+            const sd = (await sr.json()) as { code?: number; data?: { result?: BiliItem[] } };
+            return sd.code === 0 && Array.isArray(sd.data?.result) ? sd.data.result : ([] as BiliItem[]);
+          } catch {
+            return [] as BiliItem[];
+          }
+        }),
+      );
+      const allItems = batches.flat();
 
       const seen = new Set<string>();
       const scored = allItems
@@ -1632,14 +1645,15 @@ async function fetchVerifiedOfficialFallbackStream(
     .replace(/\s*-\s*topic$/i, "")
     .replace(/vevo$/i, "")
     .replace(/\bofficial(?:\s*channel)?\b/gi, "")
-    .trim();
+    .split(/\s+(?:และ|&|x|×|,)\s+/i)[0]
+    ?.trim() ?? "";
   const rawQuery =
     cleanArtist && !track.title.toLowerCase().includes(cleanArtist.toLowerCase()) && !/^youtube$/i.test(cleanArtist)
       ? `${cleanArtist} ${track.title}`
       : track.title;
   const cleanTitle =
     rawQuery
-      .replace(/\(.*?\)|\[.*?\]/g, " ")
+      .replace(/\(.*?\)|\[.*?\]|「.*?」|『.*?』|【.*?】|（.*?）/g, " ")
       .replace(/\|.*$/g, " ")
       .replace(/\b(official\s*(music\s*)?video|mv|m\/v|lyrics?|audio|hd|4k|visualizer)\b/gi, " ")
       .replace(/[-–—]+/g, " ")

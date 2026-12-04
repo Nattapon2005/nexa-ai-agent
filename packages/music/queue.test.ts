@@ -208,4 +208,17 @@ test("SoundCloud fallback scorer accepts full original tracks (even on unverifie
   assert.ok(collabOriginal < 85, `expected collab original to pass (<85), got ${collabOriginal}`);
   assert.ok(studioSolo < 85, `expected studio solo to pass (<85), got ${studioSolo}`);
   assert.equal(stylizedRemix, 999);
+
+  // Bilibili CJK-subtitled upload with Japanese corner brackets 「Official MV」
+  const biliSubtitled = scoreSoundCloudCandidate(
+    {
+      title: "[中字]GAVIN:D ft. BLVCKHEART - ได้แค่เดินมาส่ง (只能送你到这/The Last Walk)「Official MV」",
+      duration: 276_000,
+      user: { username: "做猫要做加菲猫", verified: false },
+    },
+    "GAVIN:D ft. BLVCKHEART - ได้แค่เดินมาส่ง (The Last Walk)「Official MV」",
+    "GAVIN:D และ BLVCKHEART",
+    276_000,
+  );
+  assert.ok(biliSubtitled < 85, `expected Bilibili subtitled full track to pass (<85), got ${biliSubtitled}`);
 });
